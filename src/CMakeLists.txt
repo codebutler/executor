@@ -668,7 +668,7 @@ foreach(FRONT_END ${BUILT_FRONT_ENDS})
             -sEXPORT_ES6=1
             -sEXPORT_NAME=createExecutorModule
             -sENVIRONMENT=web,worker,node
-            -sEXPORTED_RUNTIME_METHODS=FS,callMain,PThread,ENV,HEAPU8,HEAPU32
+            -sEXPORTED_RUNTIME_METHODS=FS,IDBFS,callMain,PThread,ENV,HEAPU8,HEAPU32
             # Yore rootless-windows bridge (wind/yorebridge.cpp): snapshot table
             # + input ring, polled from the embedding page. _malloc/_free back
             # the clipboard bridge's getScrap buffer (issue #659 — the JS side
