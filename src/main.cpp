@@ -79,6 +79,7 @@
 #include <thread>
 
 #include <iostream>
+#include <rsys/appearance_mgr.h>
 
 using namespace Executor;
 
@@ -314,6 +315,14 @@ static std::vector<std::string> parseCommandLine(int& argc, char **argv)
         }), "(mac, windows, or platinum) specify the appearance of windows and "
                     "menus.  For example \"executor -appearance windows\" will make each "
                     "window have a blue title bar")
+        ("platinum-scheme", po::value<std::string>()->notifier([&](const std::string& s) {
+            if(!platinum_set_color_scheme(s.c_str()))
+                throw SilentBadArgException();
+        }), "Platinum color scheme (Variation), e.g. Silver, Sapphire, Lavender")
+        ("platinum-highlight", po::value<std::string>()->notifier([&](const std::string& s) {
+            if(!platinum_set_highlight_color(s.c_str()))
+                throw SilentBadArgException();
+        }), "Platinum highlight color, e.g. Lavender, Sapphire, Crimson")
         ("scancodes", po::bool_switch(&ROMlib_use_scan_codes), 
             "different form of key mapping (may be useful in "
             "conjunction with -keyboard; not supported for all vdrivers)")

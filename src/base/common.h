@@ -4,6 +4,12 @@
 #define WIN32 /* evil hackage needed to make SDL happy */
 #endif
 
+#include <algorithm>
+#include <cstdlib>
+#if defined(__EMSCRIPTEN__) || defined(__unix__) || defined(__APPLE__)
+#include <alloca.h>
+#endif
+
 #include <rsys/macros.h>
 #include <base/functions.h>
 #include <base/traps.h>

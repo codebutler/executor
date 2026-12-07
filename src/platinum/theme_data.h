@@ -7,15 +7,20 @@ namespace platinum
 {
 /* Silver Platinum metrics — appearence/appearance/constants.py */
 constexpr int kTitlebarHeight = 19;
+constexpr int kUtilityTitlebarHeight = 11;
+constexpr int kFloatingTitlebarHeight = 11;
+constexpr int kMovableModalTitlebarHeight = 13;
 constexpr int kMenuBarHeight = 20;
 constexpr int kMenuSeparatorHeight = 12;
 constexpr int kWidgetSize = 13;
+constexpr int kFloatingWidgetSize = 10;
 constexpr int kArrowSize = 16;
 constexpr int kMinThumbSize = 16;
 constexpr int kPushOval = 8; /* FrameRoundRect oval for CDEF 23 */
 
-/* BASE_PALETTE (8-bit) — appearence/appearance/colors.py */
-constexpr uint8_t kPalette[14][3] = {
+/* BASE_PALETTE (8-bit) — appearence/appearance/colors.py
+ * Indices 0-10 fixed grayscale; indices 11-13 scheme-tinted (c0, c3, c4). */
+constexpr uint8_t kBasePalette[14][3] = {
     { 0x00, 0x00, 0x00 }, { 0x55, 0x55, 0x55 }, { 0x77, 0x77, 0x77 },
     { 0x88, 0x88, 0x88 }, { 0x99, 0x99, 0x99 }, { 0xAA, 0xAA, 0xAA },
     { 0xBB, 0xBB, 0xBB }, { 0xCC, 0xCC, 0xCC }, { 0xDD, 0xDD, 0xDD },
@@ -23,20 +28,62 @@ constexpr uint8_t kPalette[14][3] = {
     { 0x99, 0x99, 0x99 }, { 0x66, 0x66, 0x66 },
 };
 
-/* State 0 (Silver) role → palette index. */
-constexpr int kActiveRoles[17] = {
-    7, 0, 0, 10, 4, 4, 10, 10, 2, -1, -1, -1, -1, -1, 10, 2, 5
+/* Active Color Index Table (10 states × 17 roles) — WDEF 64 A4+$8D0 */
+constexpr int8_t kActiveColorTable[10][17] = {
+    {  7,  0,  0, 10,  4,  4, 10, 10,  2, -1, -1, -1, -1, -1, 10,  2,  5 }, /* 0: Normal Silver */
+    {  8,  1,  0,  9,  6,  4,  9, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 }, /* 1: Pressed */
+    { -1,  0, -1, -1, -1, -1, -1, -1, -1,  6,  1, 10,  4,  6, -1, -1, -1 }, /* 2: Rollover */
+    { -1,  1, -1, -1, -1, -1, -1, -1, -1,  8,  8,  8,  8,  8, -1, -1, -1 }, /* 3: Dimmed */
+    { -1,  0, -1, -1, -1, -1, -1, -1, -1, 12, 13, 10,  4, 12, -1, -1, -1 }, /* 4: ActiveUnavail */
+    { -1,  1, -1, -1, -1, -1, -1, -1, -1,  7,  7,  7, 11, 11, -1, -1, -1 }, /* 5: PressedUnavail */
+    {  7,  0,  0, 10,  4, -1, -1, 10,  2,  8,  1, 10,  4,  8, -1, -1, -1 }, /* 6: Grayscale */
+    {  8,  1,  0,  9,  6, -1, -1, -1, -1,  7,  7,  7,  7,  7, -1, -1, -1 }, /* 7: PressedVar */
+    { 11,  0,  0, 10, 12, -1, -1, 10, 13, 12, 13, 10,  4, 12, -1, -1, -1 }, /* 8: Normal colored */
+    { 11,  1,  0,  9, 12, -1, -1, -1, -1, 11, 12,  9,  4, 11, -1, -1, -1 }, /* 9: Pressed colored */
 };
 
-inline void role_rgb(int role, uint8_t *r, uint8_t *g, uint8_t *b)
+struct ColorScheme
 {
-    int idx = (role >= 0 && role < 17) ? kActiveRoles[role] : 0;
-    if(idx < 0 || idx > 13)
-        idx = 0;
-    *r = kPalette[idx][0];
-    *g = kPalette[idx][1];
-    *b = kPalette[idx][2];
-}
+    const char *name;
+    /* c0_Base, c1_Light, c2_Fill, c3_Dark, c4_Darkest */
+    uint8_t colors[5][3];
+};
+
+struct HighlightColor
+{
+    const char *name;
+    /* 8-step gradient: [0]=selection bg .. [3]=menu/focus highlight .. [7]=black */
+    uint8_t gradient[8][3];
+};
+
+extern const ColorScheme kColorSchemes[21];
+extern const HighlightColor kHighlightColors[18];
+
+/* Active scheme & highlight helpers (implemented in theme_data.cpp). */
+const ColorScheme &active_scheme();
+const HighlightColor &active_highlight();
+bool active_scheme_is_silver();
+
+/* Build active 14-entry palette (indices 11-13 filled from active scheme). */
+void build_active_palette(uint8_t out[14][3]);
+
+/* Resolve a WDEF color role using active scheme (state 0 for Silver, 8 for colored
+ * when tint_window is true, or always state 0 for classic Silver window chrome). */
+void role_rgb(int role, uint8_t *r, uint8_t *g, uint8_t *b, bool tint_window = false);
+
+/* Accent colors for controls: returns false for Silver/grayscale, or fills
+ * out[5][3] = { fill(c0), highlight(c1), shadow(c3), pressed(c2), dark(c4) }. */
+bool active_accent_colors(uint8_t out[5][3]);
+
+/* Active highlight gradient step (0..7). Step 3 is primary menu/focus highlight. */
+void highlight_rgb(int step, uint8_t *r, uint8_t *g, uint8_t *b);
+
+/* Dialog / modal shadow colors — constants.py */
+constexpr uint8_t kDialogShadowLight[3] = { 0xDD, 0xDD, 0xDD };
+constexpr uint8_t kDialogShadowMedium[3] = { 0x99, 0x99, 0x99 };
+constexpr uint8_t kDialogShadowDark[3] = { 0x66, 0x66, 0x66 };
+constexpr uint8_t kModalShadowLight[3] = { 0xBB, 0xBB, 0xBB };
+constexpr uint8_t kModalShadowDark[3] = { 0x77, 0x77, 0x77 };
 
 /* CDEF 23 push button — cdef23_buttons.py */
 constexpr uint8_t kBtnFill[3] = { 0xDD, 0xDD, 0xDD };
@@ -53,17 +100,33 @@ constexpr uint8_t kBevelPressed[4][3] = {
 constexpr uint8_t kCornerDot[3] = { 0x22, 0x22, 0x22 };
 constexpr uint8_t kInactiveFrame[3] = { 0x88, 0x88, 0x88 };
 
-/* Menu / focus */
+/* Menu bar */
 constexpr uint8_t kMenuBar[3] = { 0xCC, 0xCC, 0xCC };
-constexpr uint8_t kMenuHilite[3] = { 0x33, 0x66, 0xCC };
-constexpr uint8_t kFocusRing[3] = { 0x66, 0x66, 0xCC };
 
-/* WDEF widget glyph CLUTs (active / inactive) */
+/* WDEF 64 widget glyph CLUTs (active/pressed vs inactive/unpressed) */
 constexpr uint8_t kGlyphClut[16][3] = {
     { 0xFF, 0xFF, 0xFF }, { 0xCC, 0xCC, 0xCC }, { 0x99, 0x99, 0x99 },
     { 0x66, 0x66, 0x66 }, { 0xBB, 0xBB, 0xBB }, { 0xAA, 0xAA, 0xAA },
     { 0x88, 0x88, 0x88 }, { 0x77, 0x77, 0x77 }, { 0x55, 0x55, 0x55 },
     { 0x44, 0x44, 0x44 }, { 0x22, 0x22, 0x22 }, { 0x00, 0x00, 0x00 },
+    { 0x00, 0x00, 0x00 }, { 0x00, 0x00, 0x00 }, { 0x00, 0x00, 0x00 },
+    { 0x00, 0x00, 0x00 },
+};
+
+/* WDEF 67 floating widget glyph CLUTs — wdef67_floating.py */
+constexpr uint8_t kW67ClutActive[16][3] = {
+    { 0xFF, 0xFF, 0xFF }, { 0xCC, 0xCC, 0xCC }, { 0x99, 0x99, 0x99 },
+    { 0xAA, 0xAA, 0xAA }, { 0x88, 0x88, 0x88 }, { 0x22, 0x22, 0x22 },
+    { 0x66, 0x66, 0x66 }, { 0xBB, 0xBB, 0xBB }, { 0x77, 0x77, 0x77 },
+    { 0x55, 0x55, 0x55 }, { 0x44, 0x44, 0x44 }, { 0x00, 0x00, 0x00 },
+    { 0x00, 0x00, 0x00 }, { 0x00, 0x00, 0x00 }, { 0x00, 0x00, 0x00 },
+    { 0x00, 0x00, 0x00 },
+};
+constexpr uint8_t kW67ClutInactive[16][3] = {
+    { 0xFF, 0xFF, 0xFF }, { 0xCC, 0xCC, 0xCC }, { 0x99, 0x99, 0x99 },
+    { 0xEE, 0xEE, 0xEE }, { 0xDD, 0xDD, 0xDD }, { 0xAA, 0xAA, 0xAA },
+    { 0x88, 0x88, 0x88 }, { 0x22, 0x22, 0x22 }, { 0x00, 0x00, 0x00 },
+    { 0x00, 0x00, 0x00 }, { 0x00, 0x00, 0x00 }, { 0x00, 0x00, 0x00 },
     { 0x00, 0x00, 0x00 }, { 0x00, 0x00, 0x00 }, { 0x00, 0x00, 0x00 },
     { 0x00, 0x00, 0x00 },
 };
