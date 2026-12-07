@@ -22,6 +22,7 @@
 
 #include <quickdraw/cquick.h>
 #include <wind/wind.h>
+#include <rsys/appearance_mgr.h>
 #include <wind/yorebridge.h>
 #include <menu/menu.h>
 #include <res/resource.h>
@@ -336,6 +337,8 @@ ROMlib_new_window_common(WindowPeek w,
     WINDOW_CONT_REGION(w) = NewRgn();
     WINDOW_UPDATE_REGION(w) = NewRgn();
     WINDOW_DEF_PROC(w) = GetResource("WDEF"_4, proc_id >> 4);
+    if(!WINDOW_DEF_PROC(w) && platinum_active())
+        WINDOW_DEF_PROC(w) = platinum_get_wdef_handle(proc_id >> 4);
     if(!WINDOW_DEF_PROC(w))
     {
         WINDOW_DEF_PROC(w) = GetResource("WDEF"_4, 0);

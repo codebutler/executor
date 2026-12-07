@@ -20,6 +20,7 @@
 #include <wind/wind.h>
 #include <quickdraw/image.h>
 #include <rsys/executor.h>
+#include <rsys/appearance_mgr.h>
 #include <prefs/options.h>
 #include <algorithm>
 
@@ -65,8 +66,18 @@ draw_menu_title(muelem *elt,
     else
         dstr.right = elt[1].muleft;
 
-    RGBForeColor(hilite_p ? &bar_color : &title_color);
-    RGBBackColor(hilite_p ? &title_color : &bar_color);
+    if(platinum_active() && hilite_p)
+    {
+        RGBColor hi_bg;
+        platinum_menu_hilite_color(&hi_bg);
+        RGBForeColor(&ROMlib_white_rgb_color);
+        RGBBackColor(&hi_bg);
+    }
+    else
+    {
+        RGBForeColor(hilite_p ? &bar_color : &title_color);
+        RGBBackColor(hilite_p ? &title_color : &bar_color);
+    }
 
     EraseRect(&dstr);
 
@@ -195,13 +206,20 @@ mbdf_draw(int32_t draw_p)
     r.bottom = LM(MBarHeight);
     ClipRect(&r);
 
-    menu_bar_color(&bar_color);
-    RGBBackColor(&bar_color);
-    EraseRect(&r);
+    if(platinum_active())
+    {
+        platinum_draw_menubar_bevel(&r);
+    }
+    else
+    {
+        menu_bar_color(&bar_color);
+        RGBBackColor(&bar_color);
+        EraseRect(&r);
 
-    PenSize(1, 1);
-    MoveTo(r.left, LM(MBarHeight) - 1);
-    LineTo(r.right - 1, LM(MBarHeight) - 1);
+        PenSize(1, 1);
+        MoveTo(r.left, LM(MBarHeight) - 1);
+        LineTo(r.right - 1, LM(MBarHeight) - 1);
+    }
     if(draw_p == DRAWMENUBAR)
     {
         /* draw titles */

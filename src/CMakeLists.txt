@@ -527,9 +527,11 @@ set(misc_sources
   commtool.cpp cfm.cpp pef_hash.cpp
   mixed_mode.cpp appearance.cpp
   platinum/appearance_mgr.cpp
+  platinum/theme_data.cpp
   platinum/theme_qd.cpp
   platinum/wdef_platinum.cpp
   platinum/cdef_platinum.cpp
+  platinum/cdef_zoo_platinum.cpp
   platinum/menu_platinum.cpp
   executor.cpp  
   prefpanel.cpp

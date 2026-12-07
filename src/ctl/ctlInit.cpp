@@ -12,6 +12,7 @@
 #include <MemoryMgr.h>
 
 #include <ctl/ctl.h>
+#include <rsys/appearance_mgr.h>
 #include <wind/wind.h>
 #include <quickdraw/cquick.h>
 #include <res/resource.h>
@@ -30,6 +31,8 @@ ControlHandle Executor::C_NewControl(WindowPtr wst, const Rect *r, ConstStringPt
 
     retval = (ControlHandle)NewHandle((Size)sizeof(ControlRecord));
     temph = GetResource("CDEF"_4, procid >> 4);
+    if(!temph && platinum_active())
+        temph = platinum_get_cdef_handle(procid >> 4);
     if(!((*retval)->contrlDefProc = temph))
     {
         DisposeHandle((Handle)retval);

@@ -285,13 +285,24 @@ void draw_thumb(const Rect *th, bool vertical)
 
     Rect face;
     SetRect(&face, left + 1, top + 1, right - 1, bottom - 1);
-    platinum_paint_rect(&face, platinum::kThumbFill[0], platinum::kThumbFill[1],
-                        platinum::kThumbFill[2]);
+    uint8_t acc[5][3];
+    bool has_acc = platinum::active_accent_colors(acc);
+    uint8_t fill_r = has_acc ? acc[0][0] : platinum::kThumbFill[0];
+    uint8_t fill_g = has_acc ? acc[0][1] : platinum::kThumbFill[1];
+    uint8_t fill_b = has_acc ? acc[0][2] : platinum::kThumbFill[2];
+    uint8_t hi_r = has_acc ? acc[1][0] : 0xDD;
+    uint8_t hi_g = has_acc ? acc[1][1] : 0xDD;
+    uint8_t hi_b = has_acc ? acc[1][2] : 0xDD;
+    uint8_t sh_r = has_acc ? acc[2][0] : 0x99;
+    uint8_t sh_g = has_acc ? acc[2][1] : 0x99;
+    uint8_t sh_b = has_acc ? acc[2][2] : 0x99;
 
-    platinum_vline(left + 1, top + 1, bottom - 2, 0xDD, 0xDD, 0xDD);
-    platinum_hline(top + 1, left + 2, right - 2, 0xDD, 0xDD, 0xDD);
-    platinum_vline(right - 2, top + 2, bottom - 2, 0x99, 0x99, 0x99);
-    platinum_hline(bottom - 2, left + 2, right - 3, 0x99, 0x99, 0x99);
+    platinum_paint_rect(&face, fill_r, fill_g, fill_b);
+
+    platinum_vline(left + 1, top + 1, bottom - 2, hi_r, hi_g, hi_b);
+    platinum_hline(top + 1, left + 2, right - 2, hi_r, hi_g, hi_b);
+    platinum_vline(right - 2, top + 2, bottom - 2, sh_r, sh_g, sh_b);
+    platinum_hline(bottom - 2, left + 2, right - 3, sh_r, sh_g, sh_b);
 
     if(vertical)
     {
@@ -304,8 +315,8 @@ void draw_thumb(const Rect *th, bool vertical)
             {
                 for(int i = 0; i < 4; ++i)
                 {
-                    platinum_hline(gy + i * 2, gx1, gx2, 0xDD, 0xDD, 0xDD);
-                    platinum_hline(gy + i * 2 + 1, gx1, gx2, 0x99, 0x99, 0x99);
+                    platinum_hline(gy + i * 2, gx1, gx2, hi_r, hi_g, hi_b);
+                    platinum_hline(gy + i * 2 + 1, gx1, gx2, sh_r, sh_g, sh_b);
                 }
             }
         }
@@ -321,8 +332,8 @@ void draw_thumb(const Rect *th, bool vertical)
             {
                 for(int i = 0; i < 4; ++i)
                 {
-                    platinum_vline(gx + i * 2, gy1, gy2, 0xDD, 0xDD, 0xDD);
-                    platinum_vline(gx + i * 2 + 1, gy1, gy2, 0x99, 0x99, 0x99);
+                    platinum_vline(gx + i * 2, gy1, gy2, hi_r, hi_g, hi_b);
+                    platinum_vline(gx + i * 2 + 1, gy1, gy2, sh_r, sh_g, sh_b);
                 }
             }
         }
@@ -702,15 +713,17 @@ LONGINT Executor::C_cdef_platinum(INTEGER var, ControlHandle c, INTEGER mess,
 
     PortColorGuard color_guard;
     PenNormal();
-    switch(var & 0xF)
+    switch(var & 0x7)
     {
-        case pushButProc & 0xF:
+        case pushButProc & 0x7:
+        case 6: /* kControlPushButLeftIconProc (374) */
+        case 7: /* kControlPushButRightIconProc (375) */
             platinum_draw_push_button(c, (INTEGER)param);
             return 0;
-        case checkBoxProc & 0xF:
+        case checkBoxProc & 0x7:
             platinum_draw_checkbox(c, (INTEGER)param);
             return 0;
-        case radioButProc & 0xF:
+        case radioButProc & 0x7:
             platinum_draw_radio(c, (INTEGER)param);
             return 0;
         default:

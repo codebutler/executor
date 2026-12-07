@@ -15,6 +15,7 @@
 #include <quickdraw/quick.h>
 #include <quickdraw/cquick.h>
 #include <wind/wind.h>
+#include <rsys/appearance_mgr.h>
 #include <algorithm>
 
 using namespace Executor;
@@ -375,7 +376,14 @@ draw_item(Rect *rp, struct table::tableentry *tp, int32_t bit, int item, MenuHan
                                   title_color = mark_color = command_color = ROMlib_black_rgb_color;
                               });
     }
-    RGBBackColor(invert_p ? &title_color : &bk_color);
+    if(platinum_active() && invert_p)
+    {
+        RGBColor hi_bg;
+        platinum_menu_hilite_color(&hi_bg);
+        RGBBackColor(&hi_bg);
+    }
+    else
+        RGBBackColor(invert_p ? &title_color : &bk_color);
 
     rtmp.top = top;
     rtmp.bottom = bottom;
@@ -412,9 +420,18 @@ draw_item(Rect *rp, struct table::tableentry *tp, int32_t bit, int item, MenuHan
 
     if(divider_p)
     {
-        RGBForeColor(&title_color);
-        MoveTo(rp->left, v - 4);
-        LineTo(rp->right, v - 4);
+        if(platinum_active())
+        {
+            Rect div_r;
+            SetRect(&div_r, rp->left, top, rp->right, bottom);
+            platinum_draw_menu_divider(&div_r);
+        }
+        else
+        {
+            RGBForeColor(&title_color);
+            MoveTo(rp->left, v - 4);
+            LineTo(rp->right, v - 4);
+        }
     }
     else
     {
