@@ -79,6 +79,7 @@ class LocalVolume : public Volume, private ItemFactory
     virtual ItemPtr createItemForDirEntry(ItemCache& itemcache, CNID parID, CNID cnid,
         const fs::directory_entry& e, mac_string_view macname) override;
 
+    void clearName(const fs::path& newPath);
     FileItemPtr upgradeItem(FileItemPtr item, ItemFactory* betterFactory);
 
 public:

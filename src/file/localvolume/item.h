@@ -94,6 +94,11 @@ public:
     virtual bool isHidden(const fs::directory_entry& e) { return false; }
     virtual ItemPtr createItemForDirEntry(ItemCache& itemcache, CNID parID, CNID cnid,
         const fs::directory_entry& e, mac_string_view macname) = 0;
+
+    /** Before a file is made at `newPath`, or gets that name: other parts that are
+        left there of a file that is gone are not the new file's, and are set aside.
+        Throws when a file of the user's is only called like such a part. */
+    virtual void clearName(const fs::path& newPath) {}
     virtual void createFile(const fs::path& newPath)
         { throw std::logic_error("createFile unimplemented"); }
 

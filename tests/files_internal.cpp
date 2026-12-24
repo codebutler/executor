@@ -67,8 +67,21 @@ protected:
 
     void SetUp() override
     {
-        dir = fs::current_path() / fs::unique_path("temptest-%%%%-%%%%-%%%%-%%%%");
-        fs::create_directory(dir);
+        const fs::path name = fs::unique_path("temptest-%%%%-%%%%-%%%%-%%%%");
+        dir = fs::current_path() / name;
+        // The Mac makes it: a folder made behind its back it would not see for a while.
+        auto parent = nativePathToFSSpec(fs::current_path());
+        ASSERT_TRUE(parent.has_value());
+        Str255 path;
+        const std::string text = ":" + std::string((const char *)&parent->name[1], parent->name[0])
+            + ":" + name.string();
+        ASSERT_LT(text.size(), sizeof(path));
+        path[0] = text.size();
+        memcpy(path + 1, text.data(), text.size());
+        spec = parent;
+        auto pb = block(path);
+        ASSERT_EQ(noErr, PBDirCreate(&pb, false));
+        ASSERT_TRUE(fs::is_directory(dir));
         write("first", "one");
         look();
     }
@@ -161,6 +174,20 @@ TEST_F(HostFolder, aFileKeepsItsOtherPart)
     fs::rename(dir / "%third", dir / "%fourth");
     EXPECT_EQ(noErr, create(PSTR("fourth")));
     EXPECT_EQ(part, read("%fourth~"));
+    EXPECT_FALSE(fs::exists(dir / "%fourth"));
+
+    fs::rename(dir / "%fourth~", dir / "%fifth");
+    EXPECT_EQ(noErr, rename(PSTR("fourth"), PSTR("fifth")));
+    EXPECT_EQ(part, read("%fifth~"));
+    EXPECT_FALSE(fs::exists(dir / "%fifth"));
+}
+
+TEST_F(HostFolder, aPartThatAFullDiskLeftEmptyIsNotInTheWay)
+{
+    write("%first", "");
+    EXPECT_EQ(noErr, info(PSTR("first"), true));
+    EXPECT_NE("", read("%first"));
+    EXPECT_EQ("one", read("first"));
 }
 
 TEST_F(HostFolder, aFileThatIsOnlyCalledLikeAnOtherPartStays)

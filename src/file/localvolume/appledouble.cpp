@@ -36,14 +36,24 @@ static bool isAppleDouble(const fs::path& p)
     return magic == 0x00051607;
 }
 
-/** A file of the user's that is only called like the other part of `p` stays, and
-    `p` can't be made or named so. */
-static void checkADPath(const fs::path& p)
+/** Whether the file is an other part, or what a full disk has left of one. */
+static bool isLeftOver(const fs::path& p)
 {
-    fs::path adpath = makeADPath(AppleDoubleScheme::percent, p);
-    if(fs::exists(fs::symlink_status(adpath))
-        && !(fs::is_regular_file(adpath) && isAppleDouble(adpath)))
-        throw OSErrorException(dupFNErr);
+    return fs::is_regular_file(p) && (fs::file_size(p) == 0 || isAppleDouble(p));
+}
+
+void AppleDoubleItemFactory::clearName(const fs::path& newPath)
+{
+    for(auto scheme : { AppleDoubleScheme::percent, AppleDoubleScheme::dotunderscore })
+    {
+        fs::path adpath = makeADPath(scheme, newPath);
+        if(!fs::exists(fs::symlink_status(adpath)))
+            continue;
+        if(isLeftOver(adpath))
+            setAside(adpath);
+        else if(scheme == AppleDoubleScheme::percent)
+            throw OSErrorException(dupFNErr);   // this one could never get a type
+    }
 }
 
 ItemPtr AppleDoubleItemFactory::createItemForDirEntry(ItemCache& itemcache, CNID parID, CNID cnid,
@@ -65,12 +75,9 @@ void AppleDoubleItemFactory::createFile(const fs::path& path)
 {
     fs::path adpath = makeADPath(AppleDoubleScheme::percent, path);
 
-    checkADPath(path);
     PlainDataFork data(path, PlainDataFork::create);
     try
     {
-        if(fs::exists(fs::symlink_status(adpath)))
-            setAside(adpath);
         AppleSingleDoubleFile rsrc(std::make_unique<PlainDataFork>(adpath, PlainDataFork::create),
                                     AppleSingleDoubleFile::create_double);
     }
@@ -102,7 +109,10 @@ void AppleDoubleItemFactory::addParts(const fs::path& path, const ItemInfo& info
             || memcmp(&wanted.file, &written.file, sizeof(written.file)) != 0)
             throw OSErrorException(ioErr);
 
-        renameWithoutReplacing(tempPath, makeADPath(AppleDoubleScheme::percent, path));
+        fs::path adpath = makeADPath(AppleDoubleScheme::percent, path);
+        if(fs::is_regular_file(adpath) && fs::file_size(adpath) == 0)
+            setAside(adpath);
+        renameWithoutReplacing(tempPath, adpath);
     }
     catch(...)
     {
@@ -165,8 +175,6 @@ void AppleDoubleFileItem::deleteItem()
 
 void AppleDoubleFileItem::moveItem(const fs::path& newPath, mac_string_view newName)
 {
-    if(scheme == AppleDoubleScheme::percent)
-        checkADPath(newPath);
     moveTogether(path(), newPath, {{ makeADPath(scheme, path()), makeADPath(scheme, newPath) }});
 
     path_ = newPath;
@@ -238,10 +246,12 @@ AppleSingleDoubleFile::AppleSingleDoubleFile(std::unique_ptr<OpenFile> aFile)
     //GUEST<uint64_t> magicAndVersion;
     //file->read(0, &magicAndVersion, 8);
 
-    GUEST<uint16_t> n;
-    file->read(24, &n, 2);
+    // It may have been cut off by a full disk.
+    GUEST<uint16_t> n = 0;
+    if(file->read(24, &n, 2) != 2)
+        n = 0;
     descriptors.resize(n);
-    file->read(26, descriptors.data(), sizeof(EntryDescriptor) * n);
+    descriptors.resize(file->read(26, descriptors.data(), sizeof(EntryDescriptor) * n) / sizeof(EntryDescriptor));
     std::sort(descriptors.begin(), descriptors.end(), [](auto& a, auto& b) { return a.offset < b.offset; });
 }
 

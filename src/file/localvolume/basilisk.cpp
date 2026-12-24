@@ -27,6 +27,16 @@ ItemPtr BasiliskItemFactory::createItemForDirEntry(ItemCache& itemcache, CNID pa
     return nullptr;
 }
 
+void BasiliskItemFactory::clearName(const fs::path& newPath)
+{
+    for(const char *folder : { ".rsrc", ".finf" })
+    {
+        fs::path part = newPath.parent_path() / folder / newPath.filename();
+        if(fs::exists(fs::symlink_status(part)))
+            setAside(part);
+    }
+}
+
 void BasiliskItemFactory::createFile(const fs::path& newPath)
 {
     fs::path parentPath = newPath.parent_path();

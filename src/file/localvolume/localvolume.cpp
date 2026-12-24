@@ -502,10 +502,21 @@ LocalVolume::NonexistentFile LocalVolume::resolveForCreate(mac_string_view name,
     return NonexistentFile { parent, name };
 }
 
+/** A file is about to be made at `newPath`, or to get that name. */
+void LocalVolume::clearName(const fs::path& newPath)
+{
+    // It may have come after we looked, and then its parts are its own.
+    if(fs::exists(fs::symlink_status(newPath)))
+        throw OSErrorException(dupFNErr);
+    for(auto& itemFactory : itemFactories)
+        itemFactory->clearName(newPath);
+}
+
 void LocalVolume::createCommon(NonexistentFile file)
 {
-    fs::path parentPath = file.parent->path();
-    defaultItemFactory->createFile(parentPath / toUnicodeFilename(file.name));
+    fs::path newPath = file.parent->path() / toUnicodeFilename(file.name);
+    clearName(newPath);
+    defaultItemFactory->createFile(newPath);
     itemCache->flushDirectoryCache(file.parent);
 }
 void LocalVolume::PBCreate(ParmBlkPtr pb)
@@ -557,7 +568,9 @@ void LocalVolume::renameCommon(ItemPtr item, mac_string_view newName)
     itemCache->cacheDirectory(parent);
     if(parent->tryResolve(newName))
         throw OSErrorException(dupFNErr);
-    
+    if(std::dynamic_pointer_cast<FileItem>(item))
+        clearName(parent->path() / toUnicodeFilename(newName));
+
     itemCache->renameItem(item, newName);
 }
 
@@ -725,6 +738,8 @@ void LocalVolume::PBCatMove(CMovePBPtr pb)
     itemCache->cacheDirectory(newParent);
     if(newParent->tryResolve(mac_string_view(name.data(), name.size())))
         throw OSErrorException(dupFNErr);
+    if(std::dynamic_pointer_cast<FileItem>(item))
+        clearName(newParent->path() / item->path().filename());
 
     itemCache->moveItem(item, newParent);
 }
