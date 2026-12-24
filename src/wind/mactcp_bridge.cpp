@@ -53,6 +53,7 @@
 #include <base/traps.impl.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
@@ -71,6 +72,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <time/syncint.h>
 #endif
 
 using namespace Executor;
@@ -240,36 +242,55 @@ int waitFor(int fd, short events, int milliseconds) {
   return n > 0 ? p.revents : 0;
 }
 
+// The same for a stream, and the program's interrupts go on meanwhile; without
+// an end if `milliseconds` is negative. One of them may close the stream: < 0.
+int waitForStream(int stream, short events, int milliseconds) {
+  using Clock = std::chrono::steady_clock;
+  const auto until = Clock::now() + std::chrono::milliseconds(milliseconds);
+  int* slot = socketOf(stream);
+  while (slot && *slot >= 0) {
+    if (int seen = waitFor(*slot, events, 10)) return seen;
+    if (milliseconds >= 0 && Clock::now() >= until) return 0;
+    syncint_check_interrupt();
+  }
+  return -1;
+}
+
+bool isUdp(int fd) {
+  int type = 0;
+  socklen_t length = sizeof(type);
+  return getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) == 0 && type == SOCK_DGRAM;
+}
+
 int openSocket(int stream, const std::string& host, int port, bool udp) {
   int* slot = socketOf(stream);
   if (!slot) return -NET_EINVAL;
-  closeSocket(stream);
   sockaddr_in to = {};
   to.sin_family = AF_INET;
   to.sin_port = htons((uint16_t)port);
   if (inet_pton(AF_INET, host.c_str(), &to.sin_addr) != 1) return -NET_EINVAL;
+  // The answers to earlier datagrams come to the port those were sent from.
+  if (udp && *slot >= 0 && isUdp(*slot))
+    return connect(*slot, (sockaddr*)&to, sizeof(to)) < 0 ? -NET_ECONNREFUSED : 0;
+  closeSocket(stream);
   int fd = socket(AF_INET, udp ? SOCK_DGRAM : SOCK_STREAM, 0);
   if (fd < 0) return -NET_ENOSYS;
   fcntl(fd, F_SETFD, FD_CLOEXEC);
-  int flags = fcntl(fd, F_GETFL);
-  fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+  *slot = fd;
   int error = 0;
   if (connect(fd, (sockaddr*)&to, sizeof(to)) < 0) {
     error = errno;
     if (error == EINPROGRESS || error == EINTR) {
       socklen_t length = sizeof(error);
-      if (!waitFor(fd, POLLOUT, 30000)
+      if (waitForStream(stream, POLLOUT, 30000) <= 0
           || getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) < 0)
         error = ETIMEDOUT;
     }
   }
-  if (error) {
-    close(fd);
-    return -NET_ECONNREFUSED;
-  }
-  fcntl(fd, F_SETFL, flags);
-  *slot = fd;
-  return 0;
+  if (!error) return 0;
+  closeSocket(stream);
+  return -NET_ECONNREFUSED;
 }
 
 // The address this machine is known by, on the way out.
@@ -328,11 +349,12 @@ int net_round(int op, int fd, int arg,
       return 0;
     case OP_SOCK_SEND: {
       if (sock < 0) return -NET_ENOTCONN;
-      ssize_t n;
-      do
-        n = send(sock, data_in, data_in_len, MSG_NOSIGNAL);
-      while (n < 0 && errno == EINTR);
-      return n < 0 ? -NET_ECONNRESET : (int)n;
+      for (;;) {
+        ssize_t n = send(*slot, data_in, data_in_len, MSG_NOSIGNAL);
+        if (n >= 0) return (int)n;
+        if (errno != EINTR && errno != EAGAIN) return -NET_ECONNRESET;
+        if (waitForStream(fd, POLLOUT, -1) < 0) return -NET_ENOTCONN;
+      }
     }
     case OP_SOCK_RECV: {
       if (sock < 0) return -NET_ENOTCONN;
@@ -340,7 +362,7 @@ int net_round(int op, int fd, int arg,
       do
         n = recv(sock, out, std::min(arg, out_cap), 0);
       while (n < 0 && errno == EINTR);
-      if (n < 0) return -NET_ECONNRESET;
+      if (n < 0) return errno == EAGAIN ? -NET_EAGAIN : -NET_ECONNRESET;
       if (out_res_len) *out_res_len = (int)n;
       return (int)n;
     }
@@ -350,7 +372,7 @@ int net_round(int op, int fd, int arg,
       if (!events) return 0;
       char next;
       ssize_t n = recv(sock, &next, 1, MSG_PEEK | MSG_DONTWAIT);
-      if (n > 0) return POLL_READABLE;
+      if (n > 0 || (n == 0 && isUdp(sock))) return POLL_READABLE;
       return n == 0 || (errno != EAGAIN && errno != EINTR) ? POLL_CLOSED : 0;
     }
   }
@@ -465,6 +487,7 @@ enum { off_udpc_rcvBuff = 32, off_udpc_rcvBuffLen = 36, off_udpc_localPort = 42 
 enum { off_udps_remoteHost = 34, off_udps_remotePort = 38, off_udps_wdsPtr = 40, off_udps_sendLength = 48 };
 // UDPReceivePB @csParam
 enum {
+  off_udpr_timeOut = 32, // u16
   off_udpr_remoteHost = 34,
   off_udpr_remotePort = 38,
   off_udpr_rcvBuff = 40,
@@ -594,7 +617,9 @@ struct Pending {
   int fd;
   uint32_t rcvBuff;
   uint16_t rcvBuffLen;
-  bool async;
+  int off_rcvBuffLen; // where the guest reads how much came
+  bool timed;
+  std::chrono::steady_clock::time_point until;
 };
 const int MAX_PENDING = 32;
 Pending g_pending[MAX_PENDING];
@@ -616,7 +641,12 @@ void callCompletion(uint32_t pb, uint32_t comp, int16_t err) {
 // completion. Returns true if it finished (ready), false if still waiting.
 bool tryCompletePending(Pending& p) {
   int mask = net_round(OP_SOCK_POLL, p.fd, 0, nullptr, 0, 0, nullptr, 0, nullptr);
-  if (mask == 0) return false; // not readable yet, not closed
+  if (mask == 0) { // not readable yet, not closed
+    if (!p.timed || std::chrono::steady_clock::now() < p.until) return false;
+    wrW(guestPtr(p.pb), p.off_rcvBuffLen, 0);
+    callCompletion(p.pb, p.completion, meCommandTimeout);
+    return true;
+  }
   if (mask & POLL_READABLE) {
     int want = p.rcvBuffLen;
     if (want > YORE_MACTCP_DATA_BYTES) want = YORE_MACTCP_DATA_BYTES;
@@ -624,27 +654,31 @@ bool tryCompletePending(Pending& p) {
     int n = net_round(OP_SOCK_RECV, p.fd, want, nullptr, 0, /*nonblock*/ 1,
                       guestPtr(p.rcvBuff), p.rcvBuffLen, &res_len);
     if (n == -NET_EAGAIN) return false; // raced; try next tick
-    if (n <= 0) {
+    Stream* s = getStream((uint32_t)p.fd);
+    if (n < 0 || (n == 0 && !(s && s->udp))) {
       // 0 = graceful EOF, negative = reset — MacTCP reports connectionClosing.
-      wrW(guestPtr(p.pb), off_recv_rcvBuffLen, 0);
+      wrW(guestPtr(p.pb), p.off_rcvBuffLen, 0);
       callCompletion(p.pb, p.completion, meConnectionClosing);
       return true;
     }
-    wrW(guestPtr(p.pb), off_recv_rcvBuffLen, (uint16_t)res_len);
-    if (Stream* s = getStream((uint32_t)p.fd)) s->wasReadable = false;
+    wrW(guestPtr(p.pb), p.off_rcvBuffLen, (uint16_t)res_len);
+    if (s) s->wasReadable = false;
     callCompletion(p.pb, p.completion, meNoErr);
     return true;
   }
   // closed/err with nothing readable → connection closing.
-  wrW(guestPtr(p.pb), off_recv_rcvBuffLen, 0);
+  wrW(guestPtr(p.pb), p.off_rcvBuffLen, 0);
   callCompletion(p.pb, p.completion, meConnectionClosing);
   return true;
 }
 
-bool parkPending(uint32_t pb, uint32_t comp, int fd, uint32_t rcvBuff, uint16_t rcvBuffLen) {
+// `seconds`: 0 waits without an end.
+bool parkPending(uint32_t pb, uint32_t comp, int fd, uint32_t rcvBuff, uint16_t rcvBuffLen,
+                 int off_rcvBuffLen, int seconds) {
   for (int i = 0; i < MAX_PENDING; i++) {
     if (!g_pending[i].used) {
-      g_pending[i] = { true, pb, comp, fd, rcvBuff, rcvBuffLen, true };
+      g_pending[i] = { true, pb, comp, fd, rcvBuff, rcvBuffLen, off_rcvBuffLen, seconds > 0,
+                       std::chrono::steady_clock::now() + std::chrono::seconds(seconds) };
       return true;
     }
   }
@@ -682,7 +716,12 @@ syn68k_addr_t vblPoll(syn68k_addr_t /*addr*/, void* /*arg*/) {
     uint32_t sp = (uint32_t)(MACTCP_FD_BASE + i);
     // Validate the UPP before touching the net ring — a corrupt pointer here
     // used to take down the whole renderer (wasm OOB via execute68K).
-    if (s->notifyProc < 0x1000 || s->notifyProc > 0x00FFFFFF) {
+#ifdef SYN68K_BLOCK_START
+    const uint32_t memoryEnd = SYN68K_BLOCK_START;
+#else
+    const uint32_t memoryEnd = 0x01000000;
+#endif
+    if (s->notifyProc < 0x1000 || s->notifyProc >= memoryEnd) {
       DBG("ASR skip bad notifyProc=%u stream=%u", s->notifyProc, sp);
       s->notifyProc = 0;
       continue;
@@ -744,7 +783,8 @@ int16_t doActiveOpen(void* pb, Stream* s, int fd) {
   // after Connect; a second SOCK_CONNECT opened another TCP session and both
   // telnet IAC greetings coalesced in the recv buffer (got=18). Treat an
   // already-connected stream as success.
-  if (s->connected && s->remoteHost == host && s->remotePort == port) {
+  if (s->connected && s->remoteHost == host && s->remotePort == port
+      && !(net_round(OP_SOCK_POLL, fd, 0, nullptr, 0, 0, nullptr, 0, nullptr) & POLL_CLOSED)) {
     DBG("ActiveOpen already connected fd=%d — no-op", fd);
     return meNoErr;
   }
@@ -800,28 +840,40 @@ int16_t doSend(void* pb, int fd) {
   return meNoErr;
 }
 
+// The blocking receive of both protocols: `seconds` is the longest the guest
+// waits, 0 without an end. -NET_EAGAIN: nothing came.
+int recvSync(int fd, int cap, uint32_t rcvBuff, uint16_t want, int seconds, int* res_len) {
+#ifdef EMSCRIPTEN
+  (void)seconds;
+  return net_round(OP_SOCK_RECV, fd, cap, nullptr, 0, /*nonblock*/ 0,
+                   guestPtr(rcvBuff), want, res_len);
+#else
+  for (;;) {
+    int seen = waitForStream(fd, POLLIN, seconds ? seconds * 1000 : -1);
+    if (seen < 0) return -NET_ENOTCONN;
+    if (seen == 0) return -NET_EAGAIN;
+    // What was there may have been for nobody: then it goes on.
+    int n = net_round(OP_SOCK_RECV, fd, cap, nullptr, 0, /*nonblock*/ 1,
+                      guestPtr(rcvBuff), want, res_len);
+    if (n != -NET_EAGAIN) return n;
+  }
+#endif
+}
+
 // TCPRcv (synchronous): block until data or close, copy into rcvBuff, set the
 // actual length. Called only for the synchronous path; async goes via doRcvAsync.
 int16_t doRcvSync(void* pb, int fd) {
   uint16_t want = rdW(pb, off_recv_rcvBuffLen);
   uint32_t rcvBuff = rdL(pb, off_recv_rcvBuff);
-  // Flynn has been observed to issue a follow-up TCPRcv with want==previous
-  // got (e.g. 9) instead of amtUnreadData — after an IAC-sized read the PB's
-  // rcvBuffLen stays 9 and the next blocking Rcv (banner still on hold, so
-  // POLL_READABLE is false at entry) only pulls a `\r\n\r\nBusyB` crumb.
-  // Flynn's read_buf is TCP_READ_BUFSIZ (4096); treat sub-64 wants as stale
-  // and expand unconditionally so a later banner flush arrives in one chunk.
-  if (want > 0 && want < 64) {
-    DBG("Rcv(sync) fd=%d bump want %u → 4096 (stale-len workaround)", fd, want);
-    want = 4096;
-    wrW(pb, off_recv_rcvBuffLen, want);
-  }
   int cap = want;
   if (cap > YORE_MACTCP_DATA_BYTES) cap = YORE_MACTCP_DATA_BYTES;
   int res_len = 0;
-  int n = net_round(OP_SOCK_RECV, fd, cap, nullptr, 0, /*nonblock*/ 0,
-                    guestPtr(rcvBuff), want, &res_len);
+  int n = recvSync(fd, cap, rcvBuff, want, rdB(pb, off_recv_commandTimeout), &res_len);
   DBG("Rcv(sync) fd=%d want=%u got=%d res_len=%d", fd, want, n, res_len);
+  if (n == -NET_EAGAIN) {
+    wrW(pb, off_recv_rcvBuffLen, 0);
+    return meCommandTimeout;
+  }
   if (n <= 0) {
     wrW(pb, off_recv_rcvBuffLen, 0);
     return meConnectionClosing; // 0 EOF or negative reset
@@ -898,8 +950,16 @@ int16_t doUdpRead(void* pb, int fd) {
   int cap = want;
   if (cap > YORE_MACTCP_DATA_BYTES) cap = YORE_MACTCP_DATA_BYTES;
   int res_len = 0;
-  int n = net_round(OP_SOCK_RECV, fd, cap, nullptr, 0, 0, guestPtr(rcvBuff), want, &res_len);
-  if (n <= 0) { wrW(pb, off_udpr_rcvBuffLen, 0); return meConnectionClosing; }
+  int n = recvSync(fd, cap, rcvBuff, want, rdW(pb, off_udpr_timeOut), &res_len);
+#ifdef EMSCRIPTEN
+  const bool closed = n <= 0; // it has no empty datagrams
+#else
+  const bool closed = n < 0;
+#endif
+  if (closed) {
+    wrW(pb, off_udpr_rcvBuffLen, 0);
+    return n == -NET_EAGAIN ? meCommandTimeout : meConnectionClosing;
+  }
   wrW(pb, off_udpr_rcvBuffLen, (uint16_t)res_len);
   return meNoErr;
 }
@@ -1008,7 +1068,7 @@ static OSErr C_mactcp_ctl(ParmBlkPtr pbp, DCtlPtr /*dcp*/) {
         }
         ensureVblInstalled();
         parkPending(US_TO_SYN68K(pbp), US_TO_SYN68K(pbp->ioParam.ioCompletion),
-                    (int)sp, rcvBuff, want);
+                    (int)sp, rcvBuff, want, off_recv_rcvBuffLen, rdB(pb, off_recv_commandTimeout));
         pbp->ioParam.ioResult = meInProgress; // guest polls ioResult / awaits completion
         return meInProgress;
       }
@@ -1050,6 +1110,16 @@ static OSErr C_mactcp_ctl(ParmBlkPtr pbp, DCtlPtr /*dcp*/) {
     }
     case csUDPRead: {
       if (!getStream(sp)) MACTCP_COMPLETE(pbp, meInvalidStreamPtr);
+      // As TCPRcv does.
+      if (async && pbp->ioParam.ioCompletion
+          && !net_round(OP_SOCK_POLL, (int)sp, 0, nullptr, 0, 0, nullptr, 0, nullptr)) {
+        ensureVblInstalled();
+        parkPending(US_TO_SYN68K(pbp), US_TO_SYN68K(pbp->ioParam.ioCompletion), (int)sp,
+                    rdL(pb, off_udpr_rcvBuff), rdW(pb, off_udpr_rcvBuffLen),
+                    off_udpr_rcvBuffLen, rdW(pb, off_udpr_timeOut));
+        pbp->ioParam.ioResult = meInProgress;
+        return meInProgress;
+      }
       MACTCP_COMPLETE(pbp, doUdpRead(pb, (int)sp));
     }
     case csUDPRelease: {

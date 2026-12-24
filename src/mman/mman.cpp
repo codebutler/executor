@@ -470,10 +470,11 @@ static void SetupMemoryMapping(Ptr base, size_t size, void *thingOnStack)
        mach/getsect.h don't give the correct results when ASLR is active.
        Win32 might also have a way to get the addresses, or it might not.
 
-       So we just use the address of a static variable and 384MB in each direction.
+       So we just use the address of a static variable and 128MB in each direction:
+       more than 256MB of a block cannot be seen (SYN68K_BLOCK_START).
      */
     static char staticThing[32];
-    SetupOneMemoryMapping(3, (uintptr_t)&staticThing - 0x18000000 & ~3ULL, 0x2FFFFFFF);
+    SetupOneMemoryMapping(3, (uintptr_t)&staticThing - 0x8000000 & ~3ULL, 0xFFFFFFF);
 #endif
 #endif
 }

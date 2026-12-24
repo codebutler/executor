@@ -24,12 +24,21 @@ public:
     Clipboard(wl_display *display, wl_data_device_manager *manager, wl_seat *seat, Post post);
     ~Clipboard();
 
-    /* These two are for the program's thread. */
-    void copy(std::string text);
-    /* None: what is there was copied by the program itself, or is no text. */
-    std::optional<std::string> text();
+    /* These are for the program's thread. */
 
-    /* Whether another program has copied text since this was asked last. */
+    /* The program copied text. */
+    void copy(std::string text);
+    /* It emptied its scrap. */
+    void emptied();
+    /* It put something there that is no text. */
+    void putOther() { theirs_ = false; }
+    /* Gets what other programs copied. True: it is something new. */
+    bool news();
+    /* The text another program copied; none: the program's own scrap is newer,
+     * or there is no text. */
+    std::optional<std::string> text() const { return theirs_ ? known_ : std::nullopt; }
+
+    /* Whether there may be news, since this was asked last. */
     bool changed();
 
     /* The last thing the user did, by which the compositor knows that the
@@ -44,16 +53,35 @@ private:
     wl_data_device *device_;
     Post post_;
 
+    /* Every copy is offered with a type of its own too, by which it is known
+     * again: a compositor that refuses one need not say so. */
+    std::string ownKind_;
+    unsigned copies_ = 0;
     wl_data_source *source_ = nullptr;
     std::shared_ptr<const std::string> copied_;
-    wl_data_offer *fresh_ = nullptr; /* its kinds are being told */
-    std::string freshKind_;
-    wl_data_offer *offer_ = nullptr;
-    std::string kind_;
-    std::atomic<bool> readable_ = false;
+
+    struct Offer
+    {
+        wl_data_offer *offer = nullptr;
+        std::string text; /* the best of the kinds of text it has */
+        std::string own; /* which copy of the program's it is */
+    };
+    Offer fresh_; /* its kinds are being told */
+    Offer offer_;
     bool changed_ = false;
 
+    std::atomic<bool> heard_ = false; /* the last copy is on the clipboard */
+    std::atomic<bool> hasText_ = false; /* another program's */
+    std::atomic<bool> nobodys_ = true; /* no other program has put anything there */
+
+    /* The program's thread's. */
+    std::optional<std::string> known_; /* the last text of another program */
+    bool theirs_ = false; /* that is newer than the program's scrap */
+    std::optional<std::string> unheard_; /* a copy that may have been refused */
+
+    std::string ownKind() const { return ownKind_ + std::to_string(copies_); }
     void set(std::string text);
+    std::optional<std::string> read();
 };
 
 std::string fromMacRoman(const std::string& text);

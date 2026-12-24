@@ -40,7 +40,8 @@ places them, and a drag of the title bar is the compositor's own.
 
 Alt and the logo key are Command, the right Alt is Option. Keys go by their
 position, as those of a Mac's keyboard did: the layout is the one in the System
-file. Text on the clipboard is shared both ways. A window closed from the
+file. Text on the clipboard is shared both ways; a copy a program makes only as
+it is left is on the clipboard when it is used again. A window closed from the
 taskbar is sent Command-W, the menu bar Command-Q.
 
 ## Network

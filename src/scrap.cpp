@@ -105,6 +105,8 @@ LONGINT Executor::C_ZeroScrap()
     INTEGER f;
     GUEST<THz> saveZone;
 
+    if(LM(ScrapState) >= 0)
+        vdriver->zeroScrap();
     if(LM(ScrapState) < 0)
     {
         LM(ScrapCount) = 0;

@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <memory>
+#include <optional>
 
 /* Shows every window of the program as a window of the compositor's, and the
  * menu bar as one more, to which the others belong. The program draws the
@@ -27,6 +28,8 @@ public:
     void setCursorVisible(bool visible) override;
     void noteUpdatesDone() override;
     void putScrap(Executor::OSType type, Executor::LONGINT length, char *p, int count) override;
+    void zeroScrap() override;
+    std::optional<bool> scrapNews() override;
     Executor::LONGINT getScrap(Executor::OSType type, Executor::Handle h) override;
     bool beginWindowDrag() override;
     bool windowDragged() override;

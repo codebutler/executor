@@ -645,12 +645,16 @@ Executor::sendresumeevent(bool cvtclip)
     LONGINT msg;
 
     shouldBeSuspended = false;
-    if(cvtclip)
+    if(auto news = cvtclip ? vdriver->scrapNews() : std::nullopt)
     {
-        /* A program that takes no such event compares the scrap's count with
-         * the last it knows, when a window of its is activated. */
-        LM(ScrapCount) = LM(ScrapCount) + 1;
-        isSuspended = true;
+        cvtclip = *news;
+        if(cvtclip)
+        {
+            /* A program that takes no such event compares the scrap's count
+             * with the last it knows, when a window of its is activated. */
+            LM(ScrapCount) = LM(ScrapCount) + 1;
+            isSuspended = true;
+        }
     }
     if(
         (size_info.size_flags & SZacceptSuspendResumeEvents)

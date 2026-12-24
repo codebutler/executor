@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <string>
 #include <array>
@@ -119,6 +120,11 @@ public:
     virtual void putScrap(OSType type, LONGINT length, char *p, int scrap_cnt);
     virtual LONGINT getScrap(OSType type, Handle h);
     virtual void weOwnScrap();
+    /* The program empties its scrap, to put something else there. */
+    virtual void zeroScrap() {}
+    /* Whether another of the host's programs has copied something since this
+     * was asked last, if that is known. */
+    virtual std::optional<bool> scrapNews() { return {}; }
 
     virtual void setTitle(const std::string& name);
 

@@ -161,6 +161,8 @@ struct BufRec
                       * (0 / unused when screenBacked) */
     int slot;
     bool shellApp; /* created while the shell (Browser) was CurApName */
+    bool outOfReach = false; /* so far away that no base address gets there:
+                              * what the program draws goes nowhere */
     uint32_t moves = 0; /* the last hostwindows::moved it went along with */
     bool screenBacked; /* B&W port on a <32bpp screen: portBits stay on
                         * screenBits; `bytes` is host display only */
@@ -430,15 +432,46 @@ void dropRecordNoPort(uintptr_t key)
     byWin.erase(it);
 }
 
-/* Recompute biased baseAddr after a geometry change. Private-buffer windows
- * also retarget the port; screen-backed windows keep portBits on screenBits. */
+/* Compute biased baseAddr. Private-buffer windows also retarget the port;
+ * screen-backed windows keep portBits on screenBits. */
+void bias(BufRec &r, WindowPeek w)
+{
+    r.biased = biasedAddr(r);
+    if(r.screenBacked)
+    {
+        byBiased[r.biased] = &r;
+        return;
+    }
+    /* Programs hide windows far off the screen, and go on drawing in them. */
+    const VideoMemory &memory = VideoMemory::instance();
+    const bool wasOutOfReach = r.outOfReach;
+    r.outOfReach = memory.base()
+        && (!memory.reaches(r.biased) || r.rowBytes > ROWBYTES_VALUE_BITS);
+    if(r.outOfReach)
+    {
+        r.biased = 0;
+        setPortWinBuf(w, (uintptr_t)memory.nowhere(), VideoMemory::nowhereRowBytes);
+        return;
+    }
+    byBiased[r.biased] = &r;
+    setPortWinBuf(w, r.biased, r.rowBytes);
+    if(wasOutOfReach)
+        /* What was drawn meanwhile is not there. */
+        UnionRgn(WINDOW_UPDATE_REGION(w), WINDOW_CONT_REGION(w),
+                 WINDOW_UPDATE_REGION(w));
+}
+
+/* The same after a geometry change. */
 void rebias(BufRec &r, WindowPeek w)
 {
     byBiased.erase(r.biased);
-    r.biased = biasedAddr(r);
-    byBiased[r.biased] = &r;
-    if(!r.screenBacked)
-        setPortWinBuf(w, r.biased, r.rowBytes);
+    bias(r, w);
+}
+
+inline bool isNowhere(uintptr_t baseAddr)
+{
+    const VideoMemory &memory = VideoMemory::instance();
+    return memory.base() && baseAddr == (uintptr_t)memory.nowhere();
 }
 } /* namespace */
 
@@ -506,11 +539,8 @@ void Executor::yoreRootlessWindowCreated(WindowPeek w)
 
     /* Always register the display/private buffer. Screen-backed ports stay
      * on screenBits; only private-buffer windows retarget the port. */
-    rec.biased = biasedAddr(rec);
-    byBiased[rec.biased] = &rec;
     byReal[(uintptr_t)rec.bytes] = &rec;
-    if(!rec.screenBacked)
-        setPortWinBuf(w, rec.biased, rec.rowBytes);
+    bias(rec, w);
 
     WinSlot &s = table.wins[slot];
     memset(&s, 0, sizeof(s));
@@ -663,11 +693,8 @@ void Executor::yoreRootlessSyncFrame(WindowPeek w)
     r.rowBytes = newRowBytes;
     r.fl = r.gx - r.sx;
     r.ft = r.gy - r.sy;
-    r.biased = biasedAddr(r);
-    byBiased[r.biased] = &r;
     byReal[(uintptr_t)r.bytes] = &r;
-    if(!r.screenBacked)
-        setPortWinBuf(w, r.biased, r.rowBytes);
+    bias(r, w);
 
     publishGeometry(r);
     markFullDirty(r);
@@ -820,17 +847,19 @@ void Executor::yoreRootlessPublish()
 
 bool Executor::yoreRootlessIsWinBuf(uintptr_t baseAddr)
 {
-    if(byBiased.empty())
+    if(byReal.empty())
         return false;
-    return byBiased.find(baseAddr) != byBiased.end()
+    return isNowhere(baseAddr) || byBiased.find(baseAddr) != byBiased.end()
         || byReal.find(baseAddr) != byReal.end();
 }
 
 bool Executor::yoreRootlessNoteDirty(uintptr_t baseAddr, int top, int left,
                                    int bottom, int right)
 {
-    if(byBiased.empty())
+    if(byReal.empty())
         return false;
+    if(isNowhere(baseAddr))
+        return true;
     Lock lock(windowsMutex);
     BufRec *rp = nullptr;
     bool localCoords = false;

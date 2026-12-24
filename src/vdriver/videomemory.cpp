@@ -4,6 +4,7 @@
 
 #if defined(__linux__) || defined(__APPLE__)
 #include <sys/mman.h>
+#include <unistd.h>
 #define USE_VIDEO_MEMORY_BLOCK (UINTPTR_MAX > 0xFFFFFFFFu)
 #else
 #define USE_VIDEO_MEMORY_BLOCK 0
@@ -41,7 +42,11 @@ uint8_t *VideoMemory::allocate(size_t size)
     if(!base_)
         return new uint8_t[size];
 
+#if USE_VIDEO_MEMORY_BLOCK
+    static const size_t page = sysconf(_SC_PAGESIZE);
+#else
     constexpr size_t page = 4096;
+#endif
     size = (size + page - 1) & ~(page - 1);
 
     std::lock_guard lk(mutex_);

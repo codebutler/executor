@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <fcntl.h>
 #include <poll.h>
+#include <random>
 #include <thread>
 #include <unistd.h>
 #include <utility>
@@ -94,8 +96,12 @@ struct ClipboardEvents
     static void offered(void *data, wl_data_offer *offer, const char *kind)
     {
         Clipboard& c = of(data);
-        if(offer == c.fresh_ && rank(kind) < rank(c.freshKind_))
-            c.freshKind_ = kind;
+        if(offer != c.fresh_.offer)
+            return;
+        if(!std::string(kind).compare(0, c.ownKind_.size(), c.ownKind_))
+            c.fresh_.own = kind;
+        else if(rank(kind) < rank(c.fresh_.text))
+            c.fresh_.text = kind;
     }
 
     static void newOffer(void *data, wl_data_device *, wl_data_offer *offer)
@@ -106,24 +112,26 @@ struct ClipboardEvents
             [](void *, wl_data_offer *, uint32_t) {}
         };
         Clipboard& c = of(data);
-        if(c.fresh_)
-            wl_data_offer_destroy(c.fresh_);
-        c.fresh_ = offer;
-        c.freshKind_.clear();
+        if(c.fresh_.offer)
+            wl_data_offer_destroy(c.fresh_.offer);
+        c.fresh_ = { offer, "", "" };
         wl_data_offer_add_listener(offer, &listener, data);
     }
 
     static void selection(void *data, wl_data_device *, wl_data_offer *offer)
     {
         Clipboard& c = of(data);
-        if(c.offer_)
-            wl_data_offer_destroy(c.offer_);
-        c.offer_ = offer;
-        c.kind_ = offer && offer == c.fresh_ ? c.freshKind_ : "";
-        if(offer == c.fresh_)
-            c.fresh_ = nullptr;
-        c.readable_ = !c.kind_.empty() && !c.source_;
-        c.changed_ = c.changed_ || c.readable_;
+        if(c.offer_.offer)
+            wl_data_offer_destroy(c.offer_.offer);
+        c.offer_ = {};
+        if(offer && offer == c.fresh_.offer)
+            c.offer_ = std::exchange(c.fresh_, {});
+        const bool own = !c.offer_.own.empty(), last = c.offer_.own == c.ownKind();
+        if(last)
+            c.heard_ = true;
+        c.nobodys_ = !offer || own;
+        c.hasText_ = !own && !c.offer_.text.empty();
+        c.changed_ = !last;
     }
 
     static void send(void *data, wl_data_source *, const char *, int32_t file)
@@ -152,10 +160,7 @@ struct ClipboardEvents
         Clipboard& c = of(data);
         wl_data_source_destroy(source);
         if(source == c.source_)
-        {
             c.source_ = nullptr;
-            c.readable_ = !c.kind_.empty();
-        }
     }
 };
 
@@ -181,6 +186,8 @@ Clipboard::Clipboard(wl_display *display, wl_data_device_manager *manager, wl_se
     : display_(display), manager_(manager),
       device_(wl_data_device_manager_get_data_device(manager, seat)), post_(std::move(post))
 {
+    std::random_device random;
+    ownKind_ = "application/x-executor-" + std::to_string(random()) + std::to_string(random()) + "-";
     wl_data_device_add_listener(device_, &deviceListener, this);
 }
 
@@ -188,10 +195,10 @@ Clipboard::~Clipboard()
 {
     if(source_)
         wl_data_source_destroy(source_);
-    if(fresh_)
-        wl_data_offer_destroy(fresh_);
-    if(offer_)
-        wl_data_offer_destroy(offer_);
+    if(fresh_.offer)
+        wl_data_offer_destroy(fresh_.offer);
+    if(offer_.offer)
+        wl_data_offer_destroy(offer_.offer);
     wl_data_device_destroy(device_);
 }
 
@@ -202,59 +209,100 @@ bool Clipboard::changed()
 
 void Clipboard::copy(std::string text)
 {
-    readable_ = false;
+    theirs_ = false;
+    heard_ = false;
+    unheard_ = text;
     post_([this, text = std::move(text)] { set(text); });
+}
+
+void Clipboard::emptied()
+{
+    theirs_ = false;
+    unheard_.reset();
 }
 
 void Clipboard::set(std::string text)
 {
     copied_ = std::make_shared<const std::string>(std::move(text));
+    copies_++;
+    heard_ = false;
     wl_data_source *before = source_;
     source_ = wl_data_device_manager_create_data_source(manager_);
     wl_data_source_add_listener(source_, &sourceListener, this);
     for(const char *kind : textKinds)
         wl_data_source_offer(source_, kind);
+    wl_data_source_offer(source_, ownKind().c_str());
     wl_data_device_set_selection(device_, source_, serial);
     if(before)
         wl_data_source_destroy(before);
 }
 
-std::optional<std::string> Clipboard::text()
+bool Clipboard::news()
 {
-    if(!readable_)
-        return {};
+    if(heard_.exchange(false))
+    {
+        /* Whatever is there now was copied after it. */
+        unheard_.reset();
+        known_.reset();
+    }
+    const bool has = hasText_, nobodys = nobodys_;
+    auto text = has ? read() : std::nullopt;
+    if(text && text != known_)
+    {
+        known_ = std::move(text);
+        theirs_ = true;
+        unheard_.reset();
+        return true;
+    }
+    if(!text)
+    {
+        theirs_ = false;
+        known_.reset();
+    }
+    /* A program may copy just as it is left, when the compositor does not take
+     * it any more. Nobody has copied since: here it is again. */
+    if(unheard_ && (text || nobodys))
+        post_([this, again = *unheard_] { set(again); });
+    return false;
+}
+
+/* The text on the clipboard, if it is handed over whole and soon. */
+std::optional<std::string> Clipboard::read()
+{
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+
     int ends[2];
     if(pipe2(ends, O_CLOEXEC) < 0)
         return {};
     post_([this, to = ends[1]] {
-        if(offer_ && !kind_.empty())
+        if(offer_.offer && !offer_.text.empty())
         {
-            wl_data_offer_receive(offer_, kind_.c_str(), to);
+            wl_data_offer_receive(offer_.offer, offer_.text.c_str(), to);
             wl_display_flush(display_);
         }
         close(to);
     });
 
     constexpr size_t most = 8 << 20;
+    const auto until = Clock::now() + 2s;
     std::string text;
     char piece[4096];
-    for(;;)
+    ssize_t n = -1;
+    while(text.size() <= most && Clock::now() < until)
     {
         pollfd p = { ends[0], POLLIN, 0 };
-        int ready = poll(&p, 1, 1000);
-        if(ready < 0 && errno == EINTR)
+        if(poll(&p, 1, 100) <= 0)
             continue;
-        if(ready <= 0)
-            break;
-        ssize_t n = read(ends[0], piece, sizeof(piece));
+        n = ::read(ends[0], piece, sizeof(piece));
         if(n < 0 && errno == EINTR)
             continue;
         if(n <= 0)
             break;
         text.append(piece, n);
-        if(text.size() > most)
-            break;
     }
     close(ends[0]);
+    if(n)
+        return {};
     return text;
 }

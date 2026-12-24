@@ -22,10 +22,10 @@
 #include <csignal>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <poll.h>
-#include <set>
 #include <sys/eventfd.h>
 #include <unistd.h>
 
@@ -45,6 +45,8 @@ constexpr auto leavingTime = 80ms;
 /* How long a window the user holds may stay where it is before the program goes
  * on. Where it is put after that, it hears all the same. */
 constexpr auto dragRest = 700ms;
+/* A row of a pixel map has at most 0x3FFF bytes, four of them for a pixel. */
+constexpr int widestScreen = 4095, highestScreen = 8191;
 
 struct Spot
 {
@@ -192,7 +194,7 @@ struct WaylandWindowsDriver::Desk
     View *focus = nullptr;
     bool active = false, everActive = false;
     std::optional<Clock::time_point> left;
-    std::set<unsigned char> held;
+    std::map<uint32_t, unsigned char> held; /* the Mac's key by the keyboard's */
 
     wl_surface *under = nullptr; /* the pointer */
     double pointerX = 0, pointerY = 0;
@@ -339,6 +341,8 @@ struct WaylandWindowsDriver::Desk
     /* The windows have this much room: that is what the screen is. */
     void roomIs(int width, int height)
     {
+        width = std::min(width, widestScreen);
+        height = std::min(height, highestScreen);
         if(width == roomWidth && height == roomHeight)
             return;
         bool later = roomWidth != 0 && screenWidth != 0;
@@ -1093,9 +1097,7 @@ struct WaylandWindowsDriver::Desk
         if(!active)
             return;
         active = false;
-        for(auto key : held)
-            program.keyboardEvent(false, key);
-        held.clear();
+        releaseAllBut(nullptr);
         if(!menus.empty())
             dismissMenus();
         program.suspendEvent();
@@ -1104,13 +1106,28 @@ struct WaylandWindowsDriver::Desk
     void key(uint32_t code, bool down)
     {
         const unsigned char mac = macKeyOf(code);
-        if(mac == 0xFF || down == (held.count(mac) != 0))
+        if(mac == 0xFF || down == (held.count(code) != 0))
             return;
+        if(!down)
+            held.erase(code);
+        /* Two keys may be the same one there. */
+        const bool other = std::any_of(held.begin(), held.end(),
+                                       [=](const auto& each) { return each.second == mac; });
         if(down)
-            held.insert(mac);
-        else
-            held.erase(mac);
-        program.keyboardEvent(down, mac);
+            held[code] = mac;
+        if(!other)
+            program.keyboardEvent(down, mac);
+    }
+
+    /* Of the keys that were held, only `still` are; none at all without it. */
+    void releaseAllBut(const wl_array *still)
+    {
+        auto from = still ? static_cast<const uint32_t *>(still->data) : nullptr;
+        auto to = still ? from + still->size / sizeof(*from) : nullptr;
+        const auto before = held;
+        for(const auto& each : before)
+            if(std::find(from, to, each.first) == to)
+                key(each.first, false);
     }
 
     /* ── the pointer ────────────────────────────────────────────────────── */
@@ -1217,9 +1234,10 @@ struct WaylandWindowsDriver::Desk
         };
         static const wl_keyboard_listener keyboardListener = {
             [](void *, wl_keyboard *, uint32_t, int32_t file, uint32_t) { close(file); },
-            [](void *data, wl_keyboard *, uint32_t serial, wl_surface *surface, wl_array *) {
+            [](void *data, wl_keyboard *, uint32_t serial, wl_surface *surface, wl_array *keys) {
                 Desk& desk = of(data);
                 desk.used(serial);
+                desk.releaseAllBut(keys);
                 desk.entered(desk.viewOn(surface));
             },
             [](void *data, wl_keyboard *, uint32_t, wl_surface *) {
@@ -1323,14 +1341,14 @@ void WaylandWindowsDriver::makeScreen(int width, int height, int bpp)
 bool WaylandWindowsDriver::setMode(int width, int height, int bpp, bool)
 {
     std::lock_guard lk(mutex_);
-    auto pick = [](int asked, int now, int room, int least, int most) {
-        return std::clamp(asked ? asked : now ? now : room ? room : most, least, 8191);
+    auto pick = [](int asked, int now, int room, int least, int usual, int most) {
+        return std::clamp(asked ? asked : now ? now : room ? room : usual, least, most);
     };
     const bool one = desk_->oneWindow;
     makeScreen(pick(width, framebuffer_.width, one ? 640 : desk_->roomWidth,
-                    VDRIVER_MIN_SCREEN_WIDTH, VDRIVER_DEFAULT_SCREEN_WIDTH),
+                    VDRIVER_MIN_SCREEN_WIDTH, VDRIVER_DEFAULT_SCREEN_WIDTH, widestScreen),
                pick(height, framebuffer_.height, one ? 480 : desk_->roomHeight,
-                    VDRIVER_MIN_SCREEN_HEIGHT, VDRIVER_DEFAULT_SCREEN_HEIGHT),
+                    VDRIVER_MIN_SCREEN_HEIGHT, VDRIVER_DEFAULT_SCREEN_HEIGHT, highestScreen),
                bpp ? bpp : framebuffer_.bpp ? framebuffer_.bpp : 32);
     requestUpdate();
     return true;
@@ -1385,8 +1403,23 @@ void WaylandWindowsDriver::setCursorVisible(bool visible)
 
 void WaylandWindowsDriver::putScrap(OSType type, LONGINT length, char *p, int)
 {
-    if(type == "TEXT"_4 && desk_->clipboard)
+    if(!desk_->clipboard)
+        return;
+    if(type == "TEXT"_4)
         desk_->clipboard->copy(fromMacRoman(std::string(p, length)));
+    else
+        desk_->clipboard->putOther();
+}
+
+void WaylandWindowsDriver::zeroScrap()
+{
+    if(desk_->clipboard)
+        desk_->clipboard->emptied();
+}
+
+std::optional<bool> WaylandWindowsDriver::scrapNews()
+{
+    return desk_->clipboard && desk_->clipboard->news();
 }
 
 LONGINT WaylandWindowsDriver::getScrap(OSType type, Handle h)
