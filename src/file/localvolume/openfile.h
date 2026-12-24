@@ -27,6 +27,7 @@ public:
         as this. The file is closed all the same. Without it, the destructor closes. */
     virtual void close() {}
 
+    /** Whether the host lets this be written to, as it was opened. */
     virtual bool canWrite() const { return true; }
 };
 

@@ -61,11 +61,13 @@ class BasiliskPart : public OpenFile
     int8_t permission;
     std::unique_ptr<PlainDataFork> file;
 
+    bool readOnly() const { return permission == fsRdPerm || permission == fsRdDenyPerm; }
+
     PlainDataFork& toWrite()
     {
         if(!file)
         {
-            if(permission == fsRdPerm || permission == fsRdDenyPerm)
+            if(readOnly())
                 throw OSErrorException(wrPermErr);
             fs::create_directory(path.parent_path());
             file = std::make_unique<PlainDataFork>(path, PlainDataFork::create);
@@ -92,6 +94,7 @@ public:
         { return toWrite().write(offset, p, n); }
     virtual void flush() override { if(file) file->flush(); }
     virtual void close() override { if(file) file->close(); }
+    virtual bool canWrite() const override { return file ? file->canWrite() : !readOnly(); }
 };
 }
 
@@ -133,6 +136,12 @@ void BasiliskFileItem::deleteItem()
     boost::system::error_code ec;
     fs::remove(rsrc, ec);
     fs::remove(finf, ec);
+}
+
+std::vector<fs::path> BasiliskFileItem::otherParts() const
+{
+    const fs::path folder = path().parent_path(), name = path().filename();
+    return { folder / ".rsrc" / name, folder / ".finf" / name };
 }
 
 void BasiliskFileItem::moveItem(const fs::path& newPath, mac_string_view newName)

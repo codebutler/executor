@@ -19,6 +19,9 @@
 #include <hfs/hfs.h>
 #include <rsys/executor.h>
 
+#include <cstring>
+#include <vector>
+
 using namespace Executor;
 
 /*
@@ -129,10 +132,6 @@ OSErr Executor::C_FSMakeFSSpec(int16_t vRefNum, int32_t dir_id,
     return retval;
 }
 
-/*
- * Part of ugly PAUP-specific hack below
- */
-
 static void
 create_temp_name(Str63 name, int i)
 {
@@ -148,51 +147,140 @@ create_temp_name(Str63 name, int i)
     name[0] = strlen((char *)name + 1);
 }
 
+namespace
+{
+constexpr OSErr notAFile = -1302, sameFile = -1306;
+
+/** Names and moves files, and takes all of it back unless it is told to stay. */
+class Moves
+{
+    struct Step { FSSpec now; LONGINT parID; Str63 name; };
+    std::vector<Step> steps;
+
+    static OSErr move(FSSpec& file, LONGINT parID)
+    {
+        CMovePBRec pb = {};
+        pb.ioVRefNum = file.vRefNum;
+        pb.ioDirID = file.parID;
+        pb.ioNamePtr = (StringPtr)file.name;
+        pb.ioNewDirID = parID;
+        OSErr err = PBCatMove(&pb, false);
+        if(err == noErr)
+            file.parID = parID;
+        return err;
+    }
+    static OSErr rename(FSSpec& file, ConstStringPtr name)
+    {
+        OSErr err = FSpRename(&file, name);
+        if(err == noErr)
+            str255assign(file.name, name);
+        return err;
+    }
+
+public:
+    /** `file` is where it is, and becomes where it is then. */
+    OSErr operator()(FSSpec& file, LONGINT parID, ConstStringPtr name)
+    {
+        Step step;
+        step.parID = file.parID;
+        str255assign(step.name, file.name);
+        OSErr err = parID == file.parID ? rename(file, name) : move(file, parID);
+        step.now = file;
+        if(err == noErr)
+            steps.push_back(step);
+        return err;
+    }
+    void stay() { steps.clear(); }
+    ~Moves()
+    {
+        for(auto it = steps.rbegin(); it != steps.rend(); ++it)
+        {
+            OSErr err = it->parID == it->now.parID ? rename(it->now, it->name)
+                                                   : move(it->now, it->parID);
+            if(err != noErr)
+                fprintf(stderr, "a file that was to be exchanged keeps another name: %d\n", err);
+        }
+    }
+};
+}
+
+static OSErr
+get_file_info(FSSpec& spec, CInfoPBRec& cpb)
+{
+    memset(&cpb, 0, sizeof(cpb));
+    cpb.hFileInfo.ioVRefNum = spec.vRefNum;
+    cpb.hFileInfo.ioDirID = spec.parID;
+    cpb.hFileInfo.ioNamePtr = (StringPtr)spec.name;
+    OSErr err = PBGetCatInfo(&cpb, false);
+    if(err == noErr && (cpb.hFileInfo.ioFlAttrib & ATTRIB_ISADIR))
+        err = notAFile;
+    return err;
+}
+
 /*
  * On real HFS volumes we could do some B-tree manipulation to achieve
  * the correct results, *but* we'd need this code for ufs volumes anyway,
- * so for now we do the same thing on both.
+ * so for now we do the same thing on both: the files change their names, and
+ * what the Finder knows of a file stays with the name. A file that is open
+ * stays open with what is in it.
  */
 
 OSErr Executor::C_FSpExchangeFiles(FSSpecPtr src, FSSpecPtr dst)
 {
-    OSErr retval;
-
-    warning_unimplemented("poorly implemented");
     if(src->vRefNum != dst->vRefNum)
-        retval = diffVolErr;
-    else if(ROMlib_creator != "PAUP"_4 || src->parID != dst->parID)
-        retval = wrgVolTypeErr;
-    else
-    {
-        /* Evil hack to get PAUP to work -- doesn't bother adjusting FCBs */
-        FSSpec tmp_spec;
-        int i;
+        return diffVolErr;
 
-        i = 0;
-        tmp_spec = *dst;
+    FSSpec from = *src, to = *dst;
+    FSSpec one = from, other = to;
+    CInfoPBRec oneInfo, otherInfo;
+    OSErr err = get_file_info(one, oneInfo);
+    if(err == noErr)
+        err = get_file_info(other, otherInfo);
+    if(err != noErr)
+        return err;
+    if(oneInfo.hFileInfo.ioDirID == otherInfo.hFileInfo.ioDirID)     // the files' own numbers
+        return sameFile;
+    const FInfo oneFinder = oneInfo.hFileInfo.ioFlFndrInfo;
+    const FInfo otherFinder = otherInfo.hFileInfo.ioFlFndrInfo;
+
+    Moves moves;
+    int i = 0;
+    auto passing = [&](FSSpec& file) {
+        OSErr err;
         do
         {
-            create_temp_name(tmp_spec.name, i++);
-            retval = FSpRename(dst, tmp_spec.name);
-        } while(retval == dupFNErr);
-        if(retval == noErr)
-        {
-            retval = FSpRename(src, dst->name);
-            if(retval != noErr)
-                FSpRename(&tmp_spec, dst->name);
-            else
-            {
-                retval = FSpRename(&tmp_spec, src->name);
-                if(retval != noErr)
-                {
-                    FSpRename(dst, src->name);
-                    FSpRename(&tmp_spec, dst->name);
-                }
-            }
-        }
+            Str63 name;
+            create_temp_name(name, i++);
+            err = moves(file, file.parID, name);
+        } while(err == dupFNErr && i < 1000);
+        return err;
+    };
+
+    err = passing(one);
+    if(err == noErr)
+        err = passing(other);
+    if(err == noErr && from.parID != to.parID)
+    {
+        err = moves(one, to.parID, one.name);
+        if(err == noErr)
+            err = moves(other, from.parID, other.name);
     }
-    return retval;
+    if(err == noErr)
+        err = moves(one, to.parID, to.name);
+    if(err == noErr)
+        err = moves(other, from.parID, from.name);
+    if(err != noErr)
+        return err;
+    moves.stay();
+
+    // Both files are whole, whether or not these can be written.
+    auto finder = [](FSSpec& spec, FInfo was, FInfo now) {
+        if(memcmp(&was, &now, sizeof(was)) != 0)
+            FSpSetFInfo(&spec, &was);
+    };
+    finder(from, oneFinder, otherFinder);
+    finder(to, otherFinder, oneFinder);
+    return noErr;
 }
 
 typedef OSErr (*open_procp)(HParmBlkPtr pb, Boolean sync);

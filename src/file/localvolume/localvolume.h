@@ -80,6 +80,8 @@ class LocalVolume : public Volume, private ItemFactory
         const fs::directory_entry& e, mac_string_view macname) override;
 
     void clearName(const fs::path& newPath);
+    /** Before the first change to a file since somebody opened it to write. */
+    void keepBefore(const FileItemPtr& file);
     FileItemPtr upgradeItem(FileItemPtr item, ItemFactory* betterFactory);
 
 public:

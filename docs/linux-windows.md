@@ -25,6 +25,8 @@ patches are for addresses of 64 bits.
 | `--app-id` | the application id, by which a desktop finds the icon |
 | `--one-window` | the Mac's screen in one window |
 | `--sound-output <file>` | writes what is played to a file or pipe |
+| `--keep-list <file>` | keeps what programs delete or write over, and adds to this file what it put where (`src/file/localvolume/kept.h`) |
+| `--keep-prefix <text>` | how the names of the folders begin that it is kept in; needs `--keep-list` |
 
 `LocalVolume=<folder>` in the environment makes one folder the only disk;
 nothing outside it can be reached. `SystemFolder` and the other places are read

@@ -474,8 +474,7 @@ void Executor::C_CloseResFile(INTEGER rn)
 }
 
 static INTEGER
-already_open_res_file(GUEST<INTEGER> swapped_vref, GUEST<LONGINT> swapped_file_num,
-                      bool towrite)
+already_open_res_file(GUEST<INTEGER> swapped_vref, GUEST<LONGINT> swapped_file_num)
 {
     resmaphand map;
     fcbrec *fcbp;
@@ -490,11 +489,23 @@ already_open_res_file(GUEST<INTEGER> swapped_vref, GUEST<LONGINT> swapped_file_n
         VCB *vptr;
         vptr = fcbp->fcvptr;
         if(vptr->vcbVRefNum == swapped_vref && (fcbp->fcflags & fcfisres)
-           && (!towrite || (fcbp->fcflags & fcwriteperm)))
+           && (fcbp->fcflags & fcwriteperm))
             retval = (*map)->resfn;
     }
     EWALKMAP()
     return retval;
+}
+
+static bool
+has_res_map(INTEGER refnum)
+{
+    resmaphand map;
+
+    WALKMAPTOP(map)
+    if((*map)->resfn == refnum)
+        return true;
+    EWALKMAP()
+    return false;
 }
 
 INTEGER Executor::C_HOpenResFile(INTEGER vref, LONGINT dirid, ConstStringPtr fn,
@@ -539,12 +550,12 @@ INTEGER Executor::C_HOpenResFile(INTEGER vref, LONGINT dirid, ConstStringPtr fn,
            && perm != fsRdPerm)
         {
             /* Whoever may write gets the map there is: of two, one would not
-               know what the other changes. With fsCurPerm that is only one that
-               can be saved: there may be one that is open to read. */
+               know what the other changes. A map that is open to read is none:
+               what is changed in it cannot be saved. */
             INTEGER fref;
 
             fref = already_open_res_file(pbr.volumeParam.ioVRefNum,
-                                         cpb.hFileInfo.ioDirID, perm == fsCurPerm);
+                                         cpb.hFileInfo.ioDirID);
             if(fref != -1)
             {
                 LM(CurMap) = fref;
@@ -563,7 +574,16 @@ INTEGER Executor::C_HOpenResFile(INTEGER vref, LONGINT dirid, ConstStringPtr fn,
     pbr.ioParam.ioPermssn = perm;
     pbr.ioParam.ioMisc = 0;
     pbr.fileParam.ioDirID = dirid;
-    ROMlib_setreserr(PBHOpenRF(&pbr, false));
+    pbr.ioParam.ioRefNum = 0;
+    err = PBHOpenRF(&pbr, false);
+    if(err == opWrErr && pbr.ioParam.ioRefNum > 0 && has_res_map(pbr.ioParam.ioRefNum))
+    {
+        /* It is open as far as it can be: on a disk that is only to be read, a
+           program that asks for its file again gets the map that it has. */
+        LM(CurMap) = pbr.ioParam.ioRefNum;
+        /*-->*/ return pbr.ioParam.ioRefNum;
+    }
+    ROMlib_setreserr(err);
     if(LM(ResErr) != noErr)
         return (-1);
     f = pbr.ioParam.ioRefNum;
@@ -634,6 +654,9 @@ INTEGER Executor::C_HOpenResFile(INTEGER vref, LONGINT dirid, ConstStringPtr fn,
     (*map)->resfn = f;
     LM(TopMapHndl) = (Handle)map;
     LM(CurMap) = f;
+
+    /* Whatever the file says, nothing has been changed yet. */
+    (*map)->resfatr &= ~(mapChanged | mapCompact);
 
     /* check for resprload bits */
 

@@ -595,9 +595,9 @@ void Executor::C_UpdateResFile(INTEGER rn)
      *	  the one (above) it replaces.
      */
     fp = PRNTOFPERR((*map)->resfn, &err);
-    if(err == noErr && (fp->fcflags & fcwriteperm)
-       && ((*map)->resfatr & (mapChanged | mapCompact)))
-        ROMlib_setreserr(saveresfile(map));
+    if(err == noErr && ((*map)->resfatr & (mapChanged | mapCompact)))
+        // What cannot be saved is not lost without a word.
+        ROMlib_setreserr((fp->fcflags & fcwriteperm) ? saveresfile(map) : wrPermErr);
 }
 
 void Executor::C_WriteResource(Handle res)

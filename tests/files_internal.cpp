@@ -1,6 +1,7 @@
 #include "gtest/gtest.h"
 
 #include <file/file.h>
+#include <file/localvolume/kept.h>
 #include <MemoryMgr.h>
 #include <ResourceMgr.h>
 #include <util/macstrings.h>
@@ -8,8 +9,10 @@
 #include "compat.h"
 
 #include <boost/filesystem/fstream.hpp>
+#include <algorithm>
 #include <iterator>
 #include <optional>
+#include <vector>
 
 #ifndef _WIN32
 #include <csignal>
@@ -437,6 +440,381 @@ TEST_F(HostFolder, aSavedResourceFileFitsTheMapOfAnother)
     check("TEST"_4, 3, 'd', 50);
     check("LAST"_4, 1, 'c', 100);
     CloseResFile(ref);
+}
+
+TEST_F(HostFolder, aResourceFileThatIsOpenToReadIsSavedAllTheSame)
+{
+    auto open = [&](SignedByte permission) {
+        INTEGER ref = HOpenResFile(spec->vRefNum, spec->parID, PSTR("res"), permission);
+        EXPECT_EQ(noErr, ResError());
+        return ref;
+    };
+    HCreateResFile(spec->vRefNum, spec->parID, PSTR("res"));
+    ASSERT_EQ(noErr, ResError());
+
+    // Whoever comes to write after a reader does not get the reader's map.
+    INTEGER reader = open(fsRdPerm);
+    INTEGER ref = open(fsRdWrPerm);
+    EXPECT_NE(reader, ref);
+    Handle h = NewHandle(100);
+    memset(*h, 'a', 100);
+    AddResource(h, "TEST"_4, 1, PSTR(""));
+    ASSERT_EQ(noErr, ResError());
+    UpdateResFile(ref);
+    EXPECT_EQ(noErr, ResError());
+    // Whoever opens it to write again gets the same map, and there is one writer.
+    EXPECT_EQ(ref, open(fsRdWrPerm));
+    EXPECT_EQ(ref, open(fsCurPerm));
+    CloseResFile(ref);
+
+    // What the reader changes cannot be saved, and it hears so.
+    UseResFile(reader);
+    AddResource(NewHandle(10), "TEST"_4, 2, PSTR(""));
+    UpdateResFile(reader);
+    EXPECT_EQ(wrPermErr, ResError());
+    CloseResFile(reader);
+
+    ref = open(fsRdPerm);
+    Handle saved = Get1Resource("TEST"_4, 1);
+    ASSERT_NE(nullptr, saved);
+    EXPECT_EQ(std::string(100, 'a'), std::string((const char *)(char *)*saved, 100));
+    CloseResFile(ref);
+}
+
+TEST_F(HostFolder, twoFilesAreExchanged)
+{
+    auto specOf = [&](const fs::path& p) {
+        auto s = nativePathToFSSpec(p);
+        EXPECT_TRUE(s.has_value());
+        return *s;
+    };
+    ASSERT_EQ(noErr, create(PSTR("second")));
+    INTEGER ref = open(PSTR("second"), false);
+    ASSERT_EQ(noErr, append(ref, 'x', 5));
+    ASSERT_EQ(noErr, close(ref));
+    // What the Finder knows stays with the name.
+    ASSERT_EQ(noErr, info(PSTR("first"), true));
+
+    FSSpec first = specOf(dir / "first"), second = specOf(dir / "second");
+    EXPECT_EQ(noErr, FSpExchangeFiles(&second, &first));
+    EXPECT_EQ("xxxxx", read("first"));
+    EXPECT_EQ("one", read("second"));
+    FInfo finder;
+    ASSERT_EQ(noErr, FSpGetFInfo(&first, &finder));
+    EXPECT_EQ("APPL"_4, finder.fdType);
+
+    // In two folders.
+    ASSERT_EQ(noErr, createDir(PSTR("folder")));
+    FSSpec folder = specOf(dir / "folder");
+    CInfoPBRec pb = {};
+    pb.hFileInfo.ioVRefNum = folder.vRefNum;
+    pb.hFileInfo.ioDirID = folder.parID;
+    pb.hFileInfo.ioNamePtr = (StringPtr)folder.name;
+    ASSERT_EQ(noErr, PBGetCatInfo(&pb, false));
+    FSSpec inner = first;
+    inner.parID = pb.hFileInfo.ioDirID;
+    ASSERT_EQ(noErr, FSpCreate(&inner, "ttxt"_4, "TEXT"_4, 0));
+    EXPECT_EQ(noErr, FSpExchangeFiles(&inner, &first));
+    EXPECT_EQ("", read("first"));
+    EXPECT_EQ("xxxxx", read("folder/first"));
+
+    // Nothing changes when it cannot be done, and no file keeps a passing name.
+    const size_t n = count();
+    EXPECT_NE(noErr, FSpExchangeFiles(&first, &first));
+    EXPECT_NE(noErr, FSpExchangeFiles(&first, &folder));
+    FSSpec none = first;
+    memcpy(none.name, PSTR("none"), 5);
+    EXPECT_EQ(fnfErr, FSpExchangeFiles(&first, &none));
+    EXPECT_EQ(n, count());
+}
+
+namespace
+{
+/** With what is deleted or written over kept. */
+class KeptFiles : public HostFolder
+{
+protected:
+    fs::path list;
+
+    void SetUp() override
+    {
+        HostFolder::SetUp();
+        list = dir.string() + ".list";
+        kept::configure(list.string(), ".kept-");
+    }
+    void TearDown() override
+    {
+        kept::configure("", "");
+        fs::remove(list);
+        HostFolder::TearDown();
+    }
+
+    std::vector<std::vector<std::string>> entries()
+    {
+        fs::ifstream in(list, std::ios::binary);
+        std::string text { std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>() };
+        std::vector<std::vector<std::string>> all(1);
+        std::string word;
+        for(char c : text)
+        {
+            if(c == '\0')
+            {
+                all.back().push_back(word);
+                word.clear();
+            }
+            else if(c == '\n' && word.empty())
+                all.emplace_back();
+            else
+                word += c;
+        }
+        all.pop_back();
+        return all;
+    }
+    std::string at(const char *name) { return (dir / name).string(); }
+    std::string textOf(const fs::path& p)
+    {
+        fs::ifstream in(p, std::ios::binary);
+        return { std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>() };
+    }
+    size_t folders()
+    {
+        size_t n = 0;
+        for(const auto& e : fs::directory_iterator(dir))
+            n += kept::isOurs(e.path().filename());
+        return n;
+    }
+};
+}
+
+TEST_F(KeptFiles, whatIsDeletedIsMovedAside)
+{
+    // With its other part.
+    ASSERT_EQ(noErr, info(PSTR("first"), true));
+    std::vector<fs::path> parts;
+    for(const auto& e : fs::directory_iterator(dir))
+        parts.push_back(e.path().filename());
+    ASSERT_EQ(noErr, remove(PSTR("first")));
+    EXPECT_EQ(1, count());
+    EXPECT_EQ(fnfErr, info(PSTR("first"), false));
+
+    auto all = entries();
+    ASSERT_EQ(1, all.size());
+    ASSERT_EQ(4, all[0].size());
+    EXPECT_EQ("deleted", all[0][0]);
+    EXPECT_EQ(at("first"), all[0][2]);
+    EXPECT_EQ("", all[0][3]);
+    const fs::path folder = all[0][1];
+    EXPECT_EQ(dir, folder.parent_path());
+    EXPECT_EQ("one", textOf(folder / "first"));
+    for(const auto& part : parts)
+        EXPECT_TRUE(fs::exists(folder / part)) << part;
+
+    // No program is shown it.
+    CInfoPBRec pb = {};
+    pb.hFileInfo.ioVRefNum = spec->vRefNum;
+    pb.hFileInfo.ioDirID = spec->parID;
+    pb.hFileInfo.ioFDirIndex = 1;
+    Str255 name = {};
+    pb.hFileInfo.ioNamePtr = name;
+    EXPECT_EQ(fnfErr, PBGetCatInfo(&pb, false));
+}
+
+TEST_F(KeptFiles, aSavedFileIsKnownByTheNameItHad)
+{
+    ASSERT_EQ(noErr, create(PSTR("new")));
+    ASSERT_EQ(noErr, rename(PSTR("first"), PSTR("old")));
+    ASSERT_EQ(noErr, rename(PSTR("new"), PSTR("first")));
+    ASSERT_EQ(noErr, remove(PSTR("old")));
+    // One that a program made itself, a moment before.
+    ASSERT_EQ(noErr, remove(PSTR("first")));
+
+    auto all = entries();
+    ASSERT_EQ(2, all.size());
+    ASSERT_EQ(5, all[0].size());
+    EXPECT_EQ(at("old"), all[0][2]);
+    EXPECT_EQ("", all[0][3]);
+    EXPECT_EQ(at("first"), all[0][4]);
+    ASSERT_EQ(5, all[1].size());
+    EXPECT_EQ(at("first"), all[1][2]);
+    EXPECT_NE("", all[1][3]);
+    EXPECT_EQ(at("new"), all[1][4]);
+}
+
+TEST_F(KeptFiles, whatCannotBeKeptIsNotDeleted)
+{
+    kept::configure((dir / "no folder" / "list").string(), ".kept-");
+    EXPECT_NE(noErr, remove(PSTR("first")));
+    EXPECT_EQ("one", read("first"));
+    EXPECT_EQ(noErr, info(PSTR("first"), false));
+    EXPECT_EQ(1, count());
+
+    // It is written all the same.
+    INTEGER ref = open(PSTR("first"), false);
+    EXPECT_EQ(noErr, append(ref, 'x', 2));
+    EXPECT_EQ(noErr, close(ref));
+    EXPECT_EQ("onexx", read("first"));
+    EXPECT_EQ(1, count());
+}
+
+TEST_F(KeptFiles, aFileIsCopiedOnceBeforeItIsWrittenOver)
+{
+    INTEGER ref = open(PSTR("first"), false);
+    EXPECT_EQ(0, folders());
+    ASSERT_EQ(noErr, append(ref, 'x', 2));
+    ASSERT_EQ(noErr, append(ref, 'y', 2));
+    // With another name by the time it is closed.
+    ASSERT_EQ(noErr, rename(PSTR("first"), PSTR("other")));
+    ASSERT_EQ(noErr, close(ref));
+    EXPECT_EQ("onexxyy", read("other"));
+
+    auto all = entries();
+    ASSERT_EQ(2, all.size());
+    const std::string folder = all[0][1];
+    EXPECT_EQ((std::vector<std::string> { "copied", folder, at("first") }), all[0]);
+    EXPECT_EQ((std::vector<std::string> { "closed", folder, at("other") }), all[1]);
+    EXPECT_EQ("one", textOf(fs::path(folder) / "first"));
+    EXPECT_EQ(1, std::distance(fs::directory_iterator(folder), fs::directory_iterator()));
+
+    // The next time it is open is another change.
+    ref = open(PSTR("other"), false);
+    auto pb = access(ref, 0, nullptr, 0);
+    pb.ioParam.ioMisc = 1;
+    ASSERT_EQ(noErr, PBSetEOF(&pb, false));
+    ASSERT_EQ(noErr, close(ref));
+    EXPECT_EQ("o", read("other"));
+    all = entries();
+    ASSERT_EQ(4, all.size());
+    EXPECT_EQ("onexxyy", textOf(fs::path(all[2][1]) / "other"));
+
+    // A new file has nothing to keep, and one that is only read stays as it is.
+    ASSERT_EQ(noErr, create(PSTR("new")));
+    ref = open(PSTR("new"), false);
+    ASSERT_EQ(noErr, append(ref, 'z', 2));
+    ASSERT_EQ(noErr, close(ref));
+    ref = open(PSTR("other"), false);
+    EXPECT_EQ("o", contents(ref));
+    ASSERT_EQ(noErr, close(ref));
+    EXPECT_EQ(4, entries().size());
+}
+
+TEST_F(KeptFiles, aFolderGoesWithWhatWasDeletedFromIt)
+{
+    ASSERT_EQ(noErr, createDir(PSTR("folder")));
+    CInfoPBRec pb = {};
+    pb.hFileInfo.ioVRefNum = spec->vRefNum;
+    pb.hFileInfo.ioDirID = spec->parID;
+    pb.hFileInfo.ioNamePtr = PSTR("folder");
+    ASSERT_EQ(noErr, PBGetCatInfo(&pb, false));
+    FSSpec inner = *spec;
+    inner.parID = pb.hFileInfo.ioDirID;
+    ASSERT_EQ(noErr, FSpCreate(&inner, "ttxt"_4, "TEXT"_4, 0));
+    EXPECT_EQ(fBsyErr, remove(PSTR("folder")));
+    ASSERT_EQ(noErr, FSpDelete(&inner));
+    ASSERT_EQ(noErr, remove(PSTR("folder")));
+    EXPECT_FALSE(fs::exists(dir / "folder"));
+
+    auto all = entries();
+    ASSERT_EQ(2, all.size());
+    EXPECT_EQ(at("folder"), all[1][2]);
+    const fs::path was = fs::path(all[1][1]) / "folder";
+    EXPECT_TRUE(fs::exists(was / fs::path(all[0][1]).filename() / "first"));
+
+    // An empty one is gone, as ever.
+    ASSERT_EQ(noErr, createDir(PSTR("empty")));
+    ASSERT_EQ(noErr, remove(PSTR("empty")));
+    EXPECT_EQ(2, entries().size());
+}
+
+TEST_F(KeptFiles, aFolderWithAnotherNameTakesAlongWhatIsKeptInIt)
+{
+    ASSERT_EQ(noErr, createDir(PSTR("folder")));
+    CInfoPBRec pb = {};
+    pb.hFileInfo.ioVRefNum = spec->vRefNum;
+    pb.hFileInfo.ioDirID = spec->parID;
+    pb.hFileInfo.ioNamePtr = PSTR("folder");
+    ASSERT_EQ(noErr, PBGetCatInfo(&pb, false));
+    FSSpec inner = *spec;
+    inner.parID = pb.hFileInfo.ioDirID;
+    ASSERT_EQ(noErr, FSpCreate(&inner, "ttxt"_4, "TEXT"_4, 0));
+    ASSERT_EQ(noErr, FSpDelete(&inner));
+    ASSERT_EQ(noErr, rename(PSTR("folder"), PSTR("other")));
+
+    auto all = entries();
+    ASSERT_EQ(2, all.size());
+    EXPECT_EQ((std::vector<std::string> { "moved", at("folder"), at("other") }), all[1]);
+    EXPECT_TRUE(fs::exists(dir / "other" / fs::path(all[0][1]).filename() / "first"));
+}
+
+TEST_F(KeptFiles, aFileThatIsOpenGoesAlongWithItsFolder)
+{
+    ASSERT_EQ(noErr, createDir(PSTR("folder")));
+    write("folder/first", "one");
+    write("folder/second", "two");
+    CInfoPBRec pb = {};
+    pb.hFileInfo.ioVRefNum = spec->vRefNum;
+    pb.hFileInfo.ioDirID = spec->parID;
+    pb.hFileInfo.ioNamePtr = PSTR("folder");
+    ASSERT_EQ(noErr, PBGetCatInfo(&pb, false));
+    FSSpec inner = *spec;
+    inner.parID = pb.hFileInfo.ioDirID;
+    GUEST<INTEGER> before, after;
+    ASSERT_EQ(noErr, FSpOpenDF(&inner, fsRdWrPerm, &before));
+    memcpy(inner.name, PSTR("second"), 7);
+    ASSERT_EQ(noErr, FSpOpenDF(&inner, fsRdWrPerm, &after));
+
+    // One is written to before the folder has another name, one after that.
+    ASSERT_EQ(noErr, append(before, 'x', 1));
+    ASSERT_EQ(noErr, rename(PSTR("folder"), PSTR("other")));
+    ASSERT_EQ(noErr, append(after, 'x', 1));
+    ASSERT_EQ(noErr, close(before));
+    ASSERT_EQ(noErr, close(after));
+
+    auto all = entries();
+    ASSERT_EQ(5, all.size());
+    const fs::path one = all[0][1], two = all[2][1];
+    EXPECT_EQ((std::vector<std::string> { "copied", one.string(), at("folder/first") }), all[0]);
+    EXPECT_EQ((std::vector<std::string> { "moved", at("folder"), at("other") }), all[1]);
+    EXPECT_EQ((std::vector<std::string> { "copied", two.string(), at("other/second") }), all[2]);
+    EXPECT_EQ((std::vector<std::string> { "closed", one.string(), at("other/first") }), all[3]);
+    EXPECT_EQ((std::vector<std::string> { "closed", two.string(), at("other/second") }), all[4]);
+    EXPECT_EQ("one", textOf(dir / "other" / one.filename() / "first"));
+    EXPECT_EQ("two", textOf(two / "second"));
+}
+
+TEST_F(KeptFiles, aNewFileHasNoneOfTheNamesOfTheOneBefore)
+{
+    ASSERT_EQ(noErr, create(PSTR("new")));
+    ASSERT_EQ(noErr, rename(PSTR("new"), PSTR("other")));
+    ASSERT_EQ(noErr, remove(PSTR("other")));
+    ASSERT_EQ(noErr, create(PSTR("other")));
+    ASSERT_EQ(noErr, remove(PSTR("other")));
+    auto all = entries();
+    ASSERT_EQ(2, all.size());
+    EXPECT_EQ(5, all[0].size());
+    EXPECT_EQ(4, all[1].size());
+
+    // Nor is an older file new because one that is gone was.
+    kept::noteMade(dir / "new");
+    ASSERT_EQ(noErr, rename(PSTR("first"), PSTR("new")));
+    ASSERT_EQ(noErr, remove(PSTR("new")));
+    all = entries();
+    ASSERT_EQ(3, all.size());
+    EXPECT_EQ("", all[2][3]);
+}
+
+TEST_F(KeptFiles, afterAnExchangeTheOldFileIsKnownByItsName)
+{
+    ASSERT_EQ(noErr, create(PSTR("new")));
+    FSSpec first = *spec, made = *spec;
+    memcpy(made.name, PSTR("new"), 4);
+    ASSERT_EQ(noErr, FSpExchangeFiles(&made, &first));
+    ASSERT_EQ(noErr, FSpDelete(&made));
+    auto all = entries();
+    ASSERT_EQ(1, all.size());
+    EXPECT_EQ(at("new"), all[0][2]);
+    EXPECT_EQ("", all[0][3]);
+    EXPECT_EQ("one", textOf(fs::path(all[0][1]) / "new"));
+    EXPECT_NE(all[0].end(), std::find(all[0].begin() + 4, all[0].end(), at("first")));
 }
 
 #ifndef __APPLE__

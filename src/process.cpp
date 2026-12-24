@@ -138,6 +138,8 @@ get_process_info(ProcessSerialNumber *serial_number)
 
 OSErr Executor::C_GetCurrentProcess(ProcessSerialNumber *serial_number)
 {
+    if(!current_process_info)
+        return procNotFound;
     *serial_number = current_process_info->serial_number;
     return noErr;
 }
@@ -222,6 +224,8 @@ OSErr Executor::C_SameProcess(ProcessSerialNumber *serial_number0,
 
 OSErr Executor::C_GetFrontProcess(ProcessSerialNumber *serial_number, int32_t dummy)
 {
+    if(!current_process_info)
+        return procNotFound;
     *serial_number = current_process_info->serial_number;
     return noErr;
 }

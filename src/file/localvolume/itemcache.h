@@ -37,6 +37,7 @@ class ItemCache
     std::list<CachedDirectory> cachedDirectories_;
 
     void cleanDirectoryCache();
+    void noteMoved(const ItemPtr& item, const fs::path& oldPath);
 public:
     ItemCache(fs::path root, mac_string_view volumeName,
                 std::unique_ptr<CNIDMapper> cnidMapper,

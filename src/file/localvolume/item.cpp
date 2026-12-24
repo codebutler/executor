@@ -1,5 +1,6 @@
 #include "item.h"
 #include "itemcache.h"
+#include "kept.h"
 
 #include <OSUtil.h>
 #include <cerrno>
@@ -228,6 +229,7 @@ void DirectoryItem::deleteItem()
 {
     boost::system::error_code ec;
     std::vector<fs::path> ours;
+    bool isKept = false;
 
     // Of a link only the link goes, whatever is in the folder it leads to.
     const bool isLink = fs::is_symlink(fs::symlink_status(path()));
@@ -240,6 +242,12 @@ void DirectoryItem::deleteItem()
     for(; !ec && it != end; it.increment(ec))
     {
         const fs::path p = it->path();
+        if(kept::isOurs(p.filename()))
+        {
+            // What was deleted from it goes along.
+            isKept = true;
+            continue;
+        }
         if((p.filename() != ".rsrc" && p.filename() != ".finf")
             || fs::symlink_status(p).type() != fs::directory_file || !fs::is_empty(p))
             throw OSErrorException(fBsyErr);
@@ -249,6 +257,11 @@ void DirectoryItem::deleteItem()
     {
         for(const auto& p : ours)
             fs::remove(p, ec);
+        if(isKept)
+        {
+            kept::remove(path(), {});
+            return;
+        }
         fs::remove(path(), ec);
     }
 

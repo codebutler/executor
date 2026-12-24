@@ -113,7 +113,7 @@ OSErr Executor::C_AEProcessAppleEvent(EventRecord *evtrec)
     {
         AppleEvent *reply = (AppleEvent *)alloca(sizeof *reply);
         AEDesc *target = (AEDesc *)alloca(sizeof *target);
-        ProcessSerialNumber psn;
+        ProcessSerialNumber psn = {};
 
         GetCurrentProcess(&psn);
 
@@ -151,6 +151,7 @@ OSErr Executor::C_AESend(AppleEvent *evt, AppleEvent *reply,
 
     OSErr err;
 
+    *current_psn = {};
     GetCurrentProcess(current_psn);
     err = AEGetAttributePtr(evt, keyAddressAttr,
                             typeWildCard, &target_type_s,

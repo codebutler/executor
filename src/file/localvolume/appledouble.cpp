@@ -187,6 +187,11 @@ void AppleDoubleFileItem::deleteItem()
     fs::remove(adpath, ec);
 }
 
+std::vector<fs::path> AppleDoubleFileItem::otherParts() const
+{
+    return { makeADPath(scheme, path()) };
+}
+
 void AppleDoubleFileItem::moveItem(const fs::path& newPath, mac_string_view newName)
 {
     moveTogether(path(), newPath, {{ makeADPath(scheme, path()), makeADPath(scheme, newPath) }});
