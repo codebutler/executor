@@ -162,6 +162,18 @@ struct ClipboardEvents
         if(source == c.source_)
             c.source_ = nullptr;
     }
+
+    /* The compositor has read the last copy. Some never tell a program in a
+     * sandbox that it is on the clipboard. It is, if the program had the
+     * keyboard and the copy was not cancelled. */
+    static void taken(void *data, wl_callback *callback, uint32_t)
+    {
+        Clipboard& c = of(data);
+        wl_callback_destroy(callback);
+        c.taken_ = nullptr;
+        if(c.source_ && c.focused)
+            c.heard_ = true;
+    }
 };
 
 static const wl_data_device_listener deviceListener = {
@@ -193,6 +205,8 @@ Clipboard::Clipboard(wl_display *display, wl_data_device_manager *manager, wl_se
 
 Clipboard::~Clipboard()
 {
+    if(taken_)
+        wl_callback_destroy(taken_);
     if(source_)
         wl_data_source_destroy(source_);
     if(fresh_.offer)
@@ -211,7 +225,7 @@ void Clipboard::copy(std::string text)
 {
     theirs_ = false;
     heard_ = false;
-    unheard_ = text;
+    unheard_ = mine_ = text;
     post_([this, text = std::move(text)] { set(text); });
 }
 
@@ -219,6 +233,7 @@ void Clipboard::emptied()
 {
     theirs_ = false;
     unheard_.reset();
+    mine_.reset();
 }
 
 void Clipboard::set(std::string text)
@@ -235,6 +250,12 @@ void Clipboard::set(std::string text)
     wl_data_device_set_selection(device_, source_, serial);
     if(before)
         wl_data_source_destroy(before);
+
+    static const wl_callback_listener takenListener = { ClipboardEvents::taken };
+    if(taken_)
+        wl_callback_destroy(taken_);
+    taken_ = wl_display_sync(display_);
+    wl_callback_add_listener(taken_, &takenListener, this);
 }
 
 bool Clipboard::news()
@@ -247,6 +268,15 @@ bool Clipboard::news()
     }
     const bool has = hasText_, nobodys = nobodys_;
     auto text = has ? read() : std::nullopt;
+    if(text && text == mine_)
+    {
+        /* Its own copy, without the type it is known by: some compositors hand
+         * a program in a sandbox only the plain ones. The scrap has more. */
+        unheard_.reset();
+        known_.reset();
+        theirs_ = false;
+        return false;
+    }
     if(text && text != known_)
     {
         known_ = std::move(text);

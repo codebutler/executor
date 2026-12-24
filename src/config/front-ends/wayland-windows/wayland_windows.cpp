@@ -69,6 +69,7 @@ struct View
     std::unique_ptr<Surface> surface;
     xdg_surface *shell = nullptr;
     xdg_toplevel *toplevel = nullptr;
+    zxdg_toplevel_decoration_v1 *decoration = nullptr;
     xx_zone_item_v1 *item = nullptr;
 
     bool configured = false;
@@ -94,6 +95,8 @@ struct View
     {
         if(item)
             xx_zone_item_v1_destroy(item);
+        if(decoration)
+            zxdg_toplevel_decoration_v1_destroy(decoration);
         if(toplevel)
             xdg_toplevel_destroy(toplevel);
         if(shell)
@@ -192,6 +195,7 @@ struct WaylandWindowsDriver::Desk
     uint32_t enterSerial = 0;
 
     View *focus = nullptr;
+    bool handedOn = false; /* asked for the front window since the user did something */
     bool active = false, everActive = false;
     std::optional<Clock::time_point> left;
     std::map<uint32_t, unsigned char> held; /* the Mac's key by the keyboard's */
@@ -537,10 +541,17 @@ struct WaylandWindowsDriver::Desk
         xdg_toplevel_set_app_id(view->toplevel, appId.c_str());
         if(over)
             xdg_toplevel_set_parent(view->toplevel, over->toplevel);
-        if(decorations && oneWindow)
+        /* The program's own windows have a title bar, and the menu bar has
+         * none. A compositor may give a window that says nothing one of its
+         * own, which would also push it from its place. */
+        if(decorations)
+        {
+            view->decoration
+                = zxdg_decoration_manager_v1_get_toplevel_decoration(decorations, view->toplevel);
             zxdg_toplevel_decoration_v1_set_mode(
-                zxdg_decoration_manager_v1_get_toplevel_decoration(decorations, view->toplevel),
-                ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+                view->decoration, oneWindow ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE
+                                            : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+        }
         sized(*view);
         if(zone)
         {
@@ -749,12 +760,17 @@ struct WaylandWindowsDriver::Desk
                 now = w->id;
                 break;
             }
-        if(now == front)
+        /* A menu is over: the keyboard goes back from the menu bar to the window
+         * in front, which is the one that looks in use then. */
+        const bool ofBar = focus && focus == strip.get() && !buttonDown && menus.empty()
+            && !handedOn;
+        if(now == front && !ofBar)
             return;
         front = now;
         View *view = viewOf(now);
         if(!view || !view->mapped || focus == view || !active || !activation || !focus)
             return;
+        handedOn = true;
         struct Request
         {
             Desk& desk;
@@ -1079,6 +1095,7 @@ struct WaylandWindowsDriver::Desk
     void entered(View *view)
     {
         focus = view;
+        handedOn = false;
         left.reset();
         if(!active)
         {
@@ -1115,8 +1132,13 @@ struct WaylandWindowsDriver::Desk
                                        [=](const auto& each) { return each.second == mac; });
         if(down)
             held[code] = mac;
-        if(!other)
-            program.keyboardEvent(down, mac);
+        if(other)
+            return;
+        /* The compositor may tell of what was copied only as the user pastes,
+         * just before the key. */
+        if(active && clipboard && clipboard->changed())
+            program.resumeEvent(true);
+        program.keyboardEvent(down, mac);
     }
 
     /* Of the keys that were held, only `still` are; none at all without it. */
@@ -1237,12 +1259,14 @@ struct WaylandWindowsDriver::Desk
             [](void *data, wl_keyboard *, uint32_t serial, wl_surface *surface, wl_array *keys) {
                 Desk& desk = of(data);
                 desk.used(serial);
+                desk.keyboardHere(true);
                 desk.releaseAllBut(keys);
                 desk.entered(desk.viewOn(surface));
             },
             [](void *data, wl_keyboard *, uint32_t, wl_surface *) {
                 Desk& desk = of(data);
                 desk.focus = nullptr;
+                desk.keyboardHere(false);
                 desk.left = Clock::now();
             },
             [](void *data, wl_keyboard *, uint32_t serial, uint32_t, uint32_t key, uint32_t state) {
@@ -1273,6 +1297,7 @@ struct WaylandWindowsDriver::Desk
                     wl_keyboard_release(desk.keyboard);
                     desk.keyboard = nullptr;
                     desk.focus = nullptr;
+                    desk.keyboardHere(false);
                     desk.left = Clock::now();
                 }
                 if((has & WL_SEAT_CAPABILITY_POINTER) && !desk.pointer)
@@ -1291,9 +1316,16 @@ struct WaylandWindowsDriver::Desk
         wl_seat_add_listener(seat, &seatListener, this);
     }
 
+    void keyboardHere(bool here)
+    {
+        if(clipboard)
+            clipboard->focused = here;
+    }
+
     void used(uint32_t now)
     {
         serial = now;
+        handedOn = false;
         if(clipboard)
             clipboard->serial = now;
     }
