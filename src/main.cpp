@@ -40,6 +40,7 @@
 #include <mman/memsize.h>
 #include <vdriver/autorefresh.h>
 #include <sound/sounddriver.h>
+#include <sound/soundpipe.h>
 #include <error/system_error.h>
 #include <base/emustubs.h>
 #include <sane/float.h>
@@ -296,6 +297,10 @@ static std::vector<std::string> parseCommandLine(int& argc, char **argv)
     po::options_description sound("Sound");
     sound.add_options()
         ("nosound", pox::inverted_bool_switch(&sound_disabled_p), "disabe sound output")
+        ("sound-output", po::value<std::string>()->notifier([](const std::string& path) {
+            sound_driver = new SoundPipe(path);
+        }), "write what is played to a file or pipe: 8-bit unsigned samples, one "
+            "channel, 22255 a second")
         ;
     desc.add(sound);
 

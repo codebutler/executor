@@ -102,14 +102,14 @@ private:
  * window buffers exactly like the screen. Screen-backed B&W window *ports*
  * stay on screenBits; their display buffers ARE registered here so
  * YoreFrameRedirect frame draws hit the 32bpp winbuf path. */
-bool yoreRootlessIsWinBuf(uint32_t baseAddr);
+bool yoreRootlessIsWinBuf(uintptr_t baseAddr);
 void yoreRootlessMirrorControlErase(WindowPeek w, RgnHandle region);
 
 /* Dirty-note hook for the QuickDraw accrue sites. Coordinates are
  * buffer-relative (same values the sites feed dirty_rect_accrue for the
  * screen). Returns true when the bits belong to a window buffer (caller
  * skips the global screen accrue). */
-bool yoreRootlessNoteDirty(uint32_t baseAddr, int top, int left, int bottom, int right);
+bool yoreRootlessNoteDirty(uintptr_t baseAddr, int top, int left, int bottom, int right);
 
 /* Screen-damage hook (from VideoDriver::updateScreen — covers QuickDraw's
  * dirty_rect_accrue AND refresh mode's flush_shadow_screen, which catches

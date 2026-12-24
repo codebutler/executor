@@ -483,12 +483,12 @@ extern void cursor_reset_current_cursor(void);
 /* Yore rootless: window backing buffers are "screen-like" bits — same depth
  * and blit specialization as the screen (see wind/yorebridge.h). NOTE: this
  * header is already inside `namespace Executor`, so declare bare. */
-extern bool yoreRootlessIsWinBuf(uint32_t baseAddr);
+extern bool yoreRootlessIsWinBuf(uintptr_t baseAddr);
 
 #define active_screen_addr_p(bitmap)                                    \
     ((bitmap)->baseAddr == PIXMAP_BASEADDR(GD_PMAP(LM(MainDevice)))     \
      || ::Executor::yoreRootlessIsWinBuf(                                 \
-            (uint32_t)(uintptr_t)(char *)((bitmap)->baseAddr)))
+            (uintptr_t)(char *)((bitmap)->baseAddr)))
 
 /* gd flags */
 #define gdDevType 0

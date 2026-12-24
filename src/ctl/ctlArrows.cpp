@@ -673,7 +673,7 @@ save_and_switch_to_color_port_if_needed(save_t *sp)
         wp = (CGrafPtr)wmgr_port;
         sp->cp.portPixMap = (PixMapHandle)CopyMacHandle((Handle)wp->portPixMap);
         PIXMAP_BOUNDS(sp->cp.portPixMap) = qdGlobals().thePort->portBits.bounds;
-        if(yoreRootlessIsWinBuf((uint32_t)(uintptr_t)(char *)sp->port->portBits.baseAddr))
+        if(yoreRootlessIsWinBuf((uintptr_t)(char *)sp->port->portBits.baseAddr))
         {
             // Rootless mirrors are 32-bit destinations even when the guest
             // uses a classic GrafPort. Retain their actual base and stride.

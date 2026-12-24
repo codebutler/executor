@@ -1,4 +1,4 @@
-set(FRONT_ENDS qt x sdl sdl2 wayland CACHE STRING "frontends to build")
+set(FRONT_ENDS qt x sdl sdl2 wayland wayland-windows CACHE STRING "frontends to build")
 
 find_program(PERL_COMMAND perl)
 if(NOT PERL_COMMAND)
@@ -111,6 +111,7 @@ add_subdirectory(config/front-ends/sdl)
 add_subdirectory(config/front-ends/sdl2)
 add_subdirectory(config/front-ends/qt)
 add_subdirectory(config/front-ends/wayland)
+add_subdirectory(config/front-ends/wayland-windows)
 add_subdirectory(config/front-ends/headless)
 
 function(linkheader from to variant)
@@ -339,7 +340,7 @@ set(wind_sources
     wind/windColor.cpp wind/windDisplay.cpp wind/windDocdef.cpp
     wind/windInit.cpp wind/windMisc.cpp wind/windMouse.cpp wind/windSize.cpp
     wind/windUpdate.cpp wind/windRootless.cpp
-    wind/yorebridge.h wind/yorebridge.cpp
+    wind/yorebridge.h wind/yorebridge.cpp wind/hostwindows.h
     wind/mactcp_bridge.cpp)
 source_group(Windows FILES ${wind_sources})
 
@@ -355,6 +356,7 @@ set(sound_sources
     sound/soundfake.h
     
     sound/sounddriver.cpp sound/sound.cpp sound/soundIMVI.cpp sound/soundfake.cpp
+    sound/soundpipe.h sound/soundpipe.cpp
     sound/snth5.cpp
 
     SpeechManager.cpp)
@@ -410,6 +412,8 @@ source_group(Base FILES ${base_sources})
 
 set(vdriver_sources
         vdriver/vdriver.cpp
+        vdriver/videomemory.h
+        vdriver/videomemory.cpp
         vdriver/refresh.cpp
         vdriver/autorefresh.cpp 
         vdriver/dirtyrect.cpp

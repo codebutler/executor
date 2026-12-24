@@ -1,0 +1,44 @@
+#include "keys.h"
+
+#include <rsys/keyboard.h>
+#include <linux/input-event-codes.h>
+
+/* The keys beside the space bar are where the Macintosh has them: Alt is
+ * Command there, and so is the logo key, and the right Alt is Option. */
+unsigned char macKeyOf(uint32_t key)
+{
+    switch(key)
+    {
+#define KEY(name, mac) case KEY_##name: return MKV_##mac;
+        KEY(ESC, ESCAPE)
+        KEY(1, 1) KEY(2, 2) KEY(3, 3) KEY(4, 4) KEY(5, 5)
+        KEY(6, 6) KEY(7, 7) KEY(8, 8) KEY(9, 9) KEY(0, 0)
+        KEY(MINUS, MINUS) KEY(EQUAL, EQUAL) KEY(BACKSPACE, BACKSPACE) KEY(TAB, TAB)
+        KEY(Q, q) KEY(W, w) KEY(E, e) KEY(R, r) KEY(T, t)
+        KEY(Y, y) KEY(U, u) KEY(I, i) KEY(O, o) KEY(P, p)
+        KEY(LEFTBRACE, LEFTBRACKET) KEY(RIGHTBRACE, RIGHTBRACKET)
+        KEY(ENTER, RETURN) KEY(LEFTCTRL, LEFTCNTL)
+        KEY(A, a) KEY(S, s) KEY(D, d) KEY(F, f) KEY(G, g)
+        KEY(H, h) KEY(J, j) KEY(K, k) KEY(L, l)
+        KEY(SEMICOLON, SEMI) KEY(APOSTROPHE, TICK) KEY(GRAVE, BACKTICK)
+        KEY(LEFTSHIFT, LEFTSHIFT) KEY(BACKSLASH, BACKSLASH)
+        KEY(Z, z) KEY(X, x) KEY(C, c) KEY(V, v) KEY(B, b) KEY(N, n) KEY(M, m)
+        KEY(COMMA, COMMA) KEY(DOT, PERIOD) KEY(SLASH, SLASH)
+        KEY(RIGHTSHIFT, RIGHTSHIFT) KEY(SPACE, SPACE) KEY(CAPSLOCK, CAPS)
+        KEY(LEFTALT, CLOVER) KEY(LEFTMETA, CLOVER) KEY(RIGHTMETA, CLOVER)
+        KEY(RIGHTALT, RIGHTOPTION) KEY(RIGHTCTRL, RIGHTCNTL)
+        KEY(F1, F1) KEY(F2, F2) KEY(F3, F3) KEY(F4, F4) KEY(F5, F5)
+        KEY(F6, F6) KEY(F7, F7) KEY(F8, F8) KEY(F9, F9) KEY(F10, F10)
+        KEY(F11, F11) KEY(F12, F12) KEY(SYSRQ, F13) KEY(SCROLLLOCK, F14) KEY(PAUSE, F15)
+        KEY(NUMLOCK, NUMCLEAR) KEY(KPASTERISK, NUMMULTIPLY) KEY(KPSLASH, NUMDIVIDE)
+        KEY(KPMINUS, NUMMINUS) KEY(KPPLUS, NUMPLUS) KEY(KPENTER, NUMENTER)
+        KEY(KPDOT, NUMPOINT) KEY(KPEQUAL, NUMEQUAL)
+        KEY(KP0, NUM0) KEY(KP1, NUM1) KEY(KP2, NUM2) KEY(KP3, NUM3) KEY(KP4, NUM4)
+        KEY(KP5, NUM5) KEY(KP6, NUM6) KEY(KP7, NUM7) KEY(KP8, NUM8) KEY(KP9, NUM9)
+        KEY(HOME, HOME) KEY(END, END) KEY(PAGEUP, PAGEUP) KEY(PAGEDOWN, PAGEDOWN)
+        KEY(UP, UPARROW) KEY(DOWN, DOWNARROW) KEY(LEFT, LEFTARROW) KEY(RIGHT, RIGHTARROW)
+        KEY(INSERT, HELP) KEY(DELETE, DELFORWARD) KEY(102ND, BACKTICK)
+#undef KEY
+    }
+    return 0xFF;
+}

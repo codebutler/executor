@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <string>
 #include <array>
@@ -119,6 +120,11 @@ public:
     virtual void putScrap(OSType type, LONGINT length, char *p, int scrap_cnt);
     virtual LONGINT getScrap(OSType type, Handle h);
     virtual void weOwnScrap();
+    /* The program empties its scrap, to put something else there. */
+    virtual void zeroScrap() {}
+    /* Whether another of the host's programs has copied something since this
+     * was asked last, if that is known. */
+    virtual std::optional<bool> scrapNews() { return {}; }
 
     virtual void setTitle(const std::string& name);
 
@@ -137,6 +143,11 @@ public:
     virtual bool updateMode() { return false; }
 
     virtual bool handleMenuBarDrag() { return false; }
+
+    /* The user drags a window that is one of the host's too. True: the host
+     * moves it, which goes on for as long as `windowDragged`. */
+    virtual bool beginWindowDrag() { return false; }
+    virtual bool windowDragged() { return false; }
 
     uint8_t *framebuffer() { return framebuffer_.data.get(); }
     int cursorDepth() { return framebuffer_.cursorBpp; }

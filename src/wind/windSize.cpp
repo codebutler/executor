@@ -16,6 +16,11 @@
 #include <quickdraw/cquick.h>
 #include <wind/wind.h>
 #include <wind/yorebridge.h>
+#include <wind/hostwindows.h>
+#include <vdriver/vdriver.h>
+#include <time/syncint.h>
+#include <chrono>
+#include <thread>
 
 #include <algorithm>
 
@@ -222,6 +227,21 @@ void Executor::C_DragWindow(WindowPtr wp, Point p, const Rect *rp)
             ep.h = LoWord(pinned);
             if(ep.h != last.h || ep.v != last.v)
             {
+                /* The host may let the user move it, as it does its own. */
+                if(vdriver->beginWindowDrag())
+                {
+                    while(vdriver->windowDragged())
+                    {
+                        hostwindows::settle();
+                        CALLDRAGHOOK();
+                        syncint_check_interrupt();
+                        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+                    }
+                    hostwindows::settle();
+                    while(!GetOSEvent(mUpMask, &ev2))
+                        CALLDRAGHOOK();
+                    break;
+                }
                 MoveWindow(wp, origH + ep.h - p.h, origV + ep.v - p.v, false);
                 last = ep;
             }

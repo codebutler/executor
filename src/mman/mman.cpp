@@ -7,6 +7,7 @@
 /* Forward declarations in MemoryMgr.h (DO NOT DELETE THIS LINE) */
 
 #include <base/common.h>
+#include <vdriver/videomemory.h>
 #include <MemoryMgr.h>
 #include <SegmentLdr.h>
 #include <QuickDraw.h>
@@ -365,6 +366,13 @@ void ROMlib_InitZones()
 #if SIZEOF_CHAR_P != 4 || defined(TWENTYFOUR_BIT_ADDRESSING)
 static void SetupOneMemoryMapping(size_t index, uintptr_t base, size_t size)
 {
+#ifdef SYN68K_BLOCK_START
+    if(index)
+    {
+        base -= SYN68K_BLOCK_START;
+        size += SYN68K_BLOCK_START;
+    }
+#endif
     ROMlib_offsets[index] = base;
     ROMlib_offsets[index] -= index << (ADDRESS_BITS - OFFSET_TABLE_BITS);
     ROMlib_sizes[index] = size;
@@ -385,7 +393,10 @@ void SetupVideoMemoryMapping(void *base, size_t size)
 #ifdef TWENTYFOUR_BIT_ADDRESSING
     SetupMultiMemoryMapping(2, 2, (uintptr_t)base, size);
 #elif SIZEOF_CHAR_P != 4
-    SetupOneMemoryMapping(1, (uintptr_t)base, size);
+    if(auto memory = VideoMemory::of(base))
+        SetupOneMemoryMapping(1, (uintptr_t)memory->base(), memory->size());
+    else
+        SetupOneMemoryMapping(1, (uintptr_t)base, size);
 #endif
 }
 
@@ -459,10 +470,11 @@ static void SetupMemoryMapping(Ptr base, size_t size, void *thingOnStack)
        mach/getsect.h don't give the correct results when ASLR is active.
        Win32 might also have a way to get the addresses, or it might not.
 
-       So we just use the address of a static variable and 512MB in each direction.
+       So we just use the address of a static variable and 128MB in each direction:
+       more than 256MB of a block cannot be seen (SYN68K_BLOCK_START).
      */
     static char staticThing[32];
-    SetupOneMemoryMapping(3, (uintptr_t)&staticThing - 0x20000000 & ~3ULL, 0x3FFFFFFF);
+    SetupOneMemoryMapping(3, (uintptr_t)&staticThing - 0x8000000 & ~3ULL, 0xFFFFFFF);
 #endif
 #endif
 }

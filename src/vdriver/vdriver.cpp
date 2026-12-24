@@ -2,6 +2,7 @@
 #include <error/error.h>
 #include <quickdraw/region.h>
 #include <wind/yorebridge.h>
+#include <vdriver/videomemory.h>
 
 #include <thread>
 #include <condition_variable>
@@ -14,7 +15,8 @@ Framebuffer::Framebuffer(int w, int h, int d)
     : width(w), height(h), bpp(d)
 {
     rowBytes = ((width * bpp + 31) & ~31) / 8;
-    data = std::shared_ptr<uint8_t>(new uint8_t[rowBytes * height], [](uint8_t* p) { delete[] p; });
+    data = std::shared_ptr<uint8_t>(VideoMemory::instance().allocate((size_t)rowBytes * height),
+                                    [](uint8_t* p) { VideoMemory::instance().release(p); });
 }
 
 

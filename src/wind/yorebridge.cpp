@@ -30,7 +30,9 @@
 #include <quickdraw/cquick.h>
 #include <wind/wind.h>
 #include <wind/yorebridge.h>
+#include <wind/hostwindows.h>
 #include <vdriver/vdriver.h>
+#include <vdriver/videomemory.h>
 
 #include <algorithm>
 #include <atomic>
@@ -39,6 +41,8 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <mutex>
 #include <unordered_map>
 #include <MemoryMgr.h>
 
@@ -127,6 +131,19 @@ struct InputRing
     InputRec recs[RING_CAP];
 };
 
+/* Held by who changes the windows or what is known of them, and by a front end
+ * while it looks. The program draws into the pixels without it. */
+std::recursive_mutex windowsMutex;
+using Lock = std::lock_guard<std::recursive_mutex>;
+bool requested = false; /* by hostwindows::enable */
+std::function<void()> changed;
+
+void tellChanged()
+{
+    if(changed)
+        changed();
+}
+
 Table table = { YORE_MAGIC, YORE_VERSION, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, {}, 0, 1, 0, 0, {}, 0, {} };
 InputRing ring = { 0, 0, RING_CAP, 0, {} };
 
@@ -140,22 +157,33 @@ struct BufRec
     int gx, gy; /* content origin, guest-global */
     int cw, ch; /* content size */
     int fl, ft; /* frame insets: content − struct origin */
-    uint32_t biased; /* the baseAddr value stored in the port's bits
+    uintptr_t biased; /* the baseAddr value stored in the port's bits
                       * (0 / unused when screenBacked) */
     int slot;
     bool shellApp; /* created while the shell (Browser) was CurApName */
+    bool outOfReach = false; /* so far away that no base address gets there:
+                              * what the program draws goes nowhere */
+    uint32_t moves = 0; /* the last hostwindows::moved it went along with */
     bool screenBacked; /* B&W port on a <32bpp screen: portBits stay on
                         * screenBits; `bytes` is host display only */
 };
 
-std::unordered_map<uint32_t, BufRec> byWin; /* WindowPeek → rec */
-std::unordered_map<uint32_t, BufRec *> byBiased; /* biased baseAddr → rec */
-std::unordered_map<uint32_t, BufRec *> byReal; /* real buffer ptr → rec
+std::unordered_map<uintptr_t, BufRec> byWin; /* WindowPeek → rec */
+std::unordered_map<uintptr_t, BufRec *> byBiased; /* biased baseAddr → rec */
+std::unordered_map<uintptr_t, BufRec *> byReal; /* real buffer ptr → rec
     (YoreFrameRedirect binds the wmgr pixmap to the UNBIASED buffer with
     bounds = struct rect, so accrue sites hand us buffer-local coords) */
 std::vector<Rect> openMenus; /* dropdown screen rects, innermost last */
 
-inline uint32_t winKey(WindowPeek w) { return (uint32_t)(uintptr_t)w; }
+inline uintptr_t winKey(WindowPeek w) { return (uintptr_t)w; }
+
+/* What the host calls a window: its address, as the guest has it where that
+ * is not the host's own. */
+#if SIZEOF_CHAR_P == 4
+inline uint32_t windowId(WindowPeek w) { return (uint32_t)(uintptr_t)w; }
+#else
+inline uint32_t windowId(WindowPeek w) { return US_TO_SYN68K(w); }
+#endif
 
 /* Is the currently running application the shell (the Browser)? Executor
  * installs its bundled Browser as the Finder (LM(FinderName), executor.cpp)
@@ -182,6 +210,28 @@ inline bool shellStripP(const BufRec &r, WindowPeek wp)
     return r.sw >= (int)table.screenW && r.sy <= (int)table.mbarHeight;
 }
 
+/* The window the host calls `id`, if it is still there. */
+WindowPeek windowOf(uint32_t id)
+{
+    for(const auto& [key, rec] : byWin)
+        if(windowId(rec.w) == id)
+            return rec.w;
+    return nullptr;
+}
+
+uint8_t *allocatePixels(size_t size)
+{
+    try
+    {
+        return VideoMemory::instance().allocate(size);
+    }
+    catch(const std::bad_alloc&)
+    {
+        warning_unexpected("no memory for the pixels of a window");
+        return nullptr;
+    }
+}
+
 inline void atomicStore(uint32_t *p, uint32_t v)
 {
     __atomic_store_n(p, v, __ATOMIC_RELEASE);
@@ -205,13 +255,13 @@ void contentGeometry(WindowPeek w, int *gx, int *gy, int *cw, int *ch)
  * address via bounds, so baseAddr = real - (sy*rowBytes + sx*4). uint32
  * wraparound in the intermediate is fine — offsets re-wrap exactly
  * (wasm32 pointer math is modular). */
-uint32_t biasedAddr(const BufRec &r)
+uintptr_t biasedAddr(const BufRec &r)
 {
-    return (uint32_t)(uintptr_t)r.bytes
-        - (uint32_t)(r.sy * r.rowBytes + r.sx * 4);
+    return (uintptr_t)r.bytes
+        - (uintptr_t)((intptr_t)r.sy * r.rowBytes + r.sx * 4);
 }
 
-void setPortBaseAddr(WindowPeek w, uint32_t biased, int rowBytes)
+void setPortBaseAddr(WindowPeek w, uintptr_t biased, int rowBytes)
 {
     if(CGrafPort_p(w))
     {
@@ -230,7 +280,7 @@ void setPortBaseAddr(WindowPeek w, uint32_t biased, int rowBytes)
 /* Point a color port at a private 32bpp winbuf. Under a <32bpp screen the
  * port's pixmap still carries the device's 1-bit fields from InitCPort —
  * upgrade them so QD blits at 32bpp into the buffer. */
-void setPortWinBuf(WindowPeek w, uint32_t biased, int rowBytes)
+void setPortWinBuf(WindowPeek w, uintptr_t biased, int rowBytes)
 {
     setPortBaseAddr(w, biased, rowBytes);
     if(CGrafPort_p(w) && PIXMAP_PIXEL_SIZE(GD_PMAP(LM(MainDevice))) != 32)
@@ -367,7 +417,7 @@ void expandScreenBacked(BufRec &r, int cl = INT_MIN, int ct = INT_MIN,
  * guest ABANDONED the window (InitWindows at app launch resets
  * LM(WindowList) without CloseWindow) — the record's memory may already be
  * freed or reused, so only our own state is safe to touch. */
-void dropRecordNoPort(uint32_t key)
+void dropRecordNoPort(uintptr_t key)
 {
     auto it = byWin.find(key);
     if(it == byWin.end())
@@ -377,20 +427,51 @@ void dropRecordNoPort(uint32_t key)
     /* Display buffers are always registered in byBiased (for YoreFrameRedirect
      * / dirty notes), even when the window port stays screen-backed. */
     byBiased.erase(r.biased);
-    byReal.erase((uint32_t)(uintptr_t)r.bytes);
-    free(r.bytes);
+    byReal.erase((uintptr_t)r.bytes);
+    VideoMemory::instance().release(r.bytes);
     byWin.erase(it);
 }
 
-/* Recompute biased baseAddr after a geometry change. Private-buffer windows
- * also retarget the port; screen-backed windows keep portBits on screenBits. */
+/* Compute biased baseAddr. Private-buffer windows also retarget the port;
+ * screen-backed windows keep portBits on screenBits. */
+void bias(BufRec &r, WindowPeek w)
+{
+    r.biased = biasedAddr(r);
+    if(r.screenBacked)
+    {
+        byBiased[r.biased] = &r;
+        return;
+    }
+    /* Programs hide windows far off the screen, and go on drawing in them. */
+    const VideoMemory &memory = VideoMemory::instance();
+    const bool wasOutOfReach = r.outOfReach;
+    r.outOfReach = memory.base()
+        && (!memory.reaches(r.biased) || r.rowBytes > ROWBYTES_VALUE_BITS);
+    if(r.outOfReach)
+    {
+        r.biased = 0;
+        setPortWinBuf(w, (uintptr_t)memory.nowhere(), VideoMemory::nowhereRowBytes);
+        return;
+    }
+    byBiased[r.biased] = &r;
+    setPortWinBuf(w, r.biased, r.rowBytes);
+    if(wasOutOfReach)
+        /* What was drawn meanwhile is not there. */
+        UnionRgn(WINDOW_UPDATE_REGION(w), WINDOW_CONT_REGION(w),
+                 WINDOW_UPDATE_REGION(w));
+}
+
+/* The same after a geometry change. */
 void rebias(BufRec &r, WindowPeek w)
 {
     byBiased.erase(r.biased);
-    r.biased = biasedAddr(r);
-    byBiased[r.biased] = &r;
-    if(!r.screenBacked)
-        setPortWinBuf(w, r.biased, r.rowBytes);
+    bias(r, w);
+}
+
+inline bool isNowhere(uintptr_t baseAddr)
+{
+    const VideoMemory &memory = VideoMemory::instance();
+    return memory.base() && baseAddr == (uintptr_t)memory.nowhere();
 }
 } /* namespace */
 
@@ -405,7 +486,7 @@ bool Executor::yoreRootlessEnabled()
     if(cached < 0)
     {
         const char *v = getenv("YORE_ROOTLESS_WINDOWS");
-        cached = (v && v[0] == '1') ? 1 : 0;
+        cached = requested || (v && v[0] == '1') ? 1 : 0;
     }
     return cached == 1;
 }
@@ -414,6 +495,7 @@ void Executor::yoreRootlessWindowCreated(WindowPeek w)
 {
     if(!yoreRootlessEnabled())
         return;
+    Lock lock(windowsMutex);
     /* A live window can't share an address with another live window: an
      * existing entry here means the old WindowRecord was abandoned (app
      * launch) and the heap recycled its address. Drop the stale record —
@@ -447,7 +529,7 @@ void Executor::yoreRootlessWindowCreated(WindowPeek w)
      * in byBiased for YoreFrameRedirect — frame chrome often sits above the
      * screen and must not be drawn into the framebuffer). */
     r.screenBacked = (vdriver && vdriver->bpp() == 1) && !CGrafPort_p(w);
-    r.bytes = (uint8_t *)malloc((size_t)r.rowBytes * r.sh);
+    r.bytes = allocatePixels((size_t)r.rowBytes * r.sh);
     if(!r.bytes)
         return;
     memset(r.bytes, 0xFF, (size_t)r.rowBytes * r.sh); /* white */
@@ -457,15 +539,12 @@ void Executor::yoreRootlessWindowCreated(WindowPeek w)
 
     /* Always register the display/private buffer. Screen-backed ports stay
      * on screenBits; only private-buffer windows retarget the port. */
-    rec.biased = biasedAddr(rec);
-    byBiased[rec.biased] = &rec;
-    byReal[(uint32_t)(uintptr_t)rec.bytes] = &rec;
-    if(!rec.screenBacked)
-        setPortWinBuf(w, rec.biased, rec.rowBytes);
+    byReal[(uintptr_t)rec.bytes] = &rec;
+    bias(rec, w);
 
     WinSlot &s = table.wins[slot];
     memset(&s, 0, sizeof(s));
-    s.hwnd = winKey(w);
+    s.hwnd = windowId(w);
     publishGeometry(rec);
     if(rec.screenBacked)
         expandScreenBacked(rec);
@@ -476,6 +555,7 @@ void Executor::yoreRootlessWindowCreated(WindowPeek w)
 
 void Executor::yoreRootlessWindowDisposed(WindowPeek w)
 {
+    Lock lock(windowsMutex);
     auto it = byWin.find(winKey(w));
     if(it == byWin.end())
         return;
@@ -486,7 +566,7 @@ void Executor::yoreRootlessWindowDisposed(WindowPeek w)
         /* Point the dying port back at the screen so any late draws scribble
          * the (invisible) screen instead of freed memory. */
         PixMapHandle screenPM = GD_PMAP(LM(MainDevice));
-        setPortBaseAddr(w, (uint32_t)(uintptr_t)(char *)PIXMAP_BASEADDR(screenPM),
+        setPortBaseAddr(w, (uintptr_t)(char *)PIXMAP_BASEADDR(screenPM),
                         PIXMAP_ROWBYTES(screenPM) & 0x3FFF);
         if(CGrafPort_p(w) && !screen32())
         {
@@ -499,15 +579,16 @@ void Executor::yoreRootlessWindowDisposed(WindowPeek w)
     /* screenBacked: port already points at screenBits — leave it alone. */
 
     byBiased.erase(r.biased);
-    byReal.erase((uint32_t)(uintptr_t)r.bytes);
+    byReal.erase((uintptr_t)r.bytes);
     table.wins[r.slot].hwnd = 0;
-    free(r.bytes);
+    VideoMemory::instance().release(r.bytes);
     byWin.erase(it);
     yoreRootlessPublish();
 }
 
 void Executor::yoreRootlessWindowMoved(WindowPeek w)
 {
+    Lock lock(windowsMutex);
     auto it = byWin.find(winKey(w));
     if(it == byWin.end())
         return;
@@ -529,6 +610,7 @@ void Executor::yoreRootlessWindowMoved(WindowPeek w)
 
 void Executor::yoreRootlessWindowResized(WindowPeek w)
 {
+    Lock lock(windowsMutex);
     auto it = byWin.find(winKey(w));
     if(it == byWin.end())
         return;
@@ -544,6 +626,7 @@ void Executor::yoreRootlessWindowResized(WindowPeek w)
 
 void Executor::yoreRootlessSyncFrame(WindowPeek w)
 {
+    Lock lock(windowsMutex);
     auto it = byWin.find(winKey(w));
     if(it == byWin.end())
         return;
@@ -576,7 +659,7 @@ void Executor::yoreRootlessSyncFrame(WindowPeek w)
     }
 
     int newRowBytes = nsw * 4;
-    uint8_t *nb = (uint8_t *)malloc((size_t)newRowBytes * nsh);
+    uint8_t *nb = allocatePixels((size_t)newRowBytes * nsh);
     if(!nb)
         return;
     memset(nb, 0xFF, (size_t)newRowBytes * nsh);
@@ -600,8 +683,8 @@ void Executor::yoreRootlessSyncFrame(WindowPeek w)
     }
 
     byBiased.erase(r.biased);
-    byReal.erase((uint32_t)(uintptr_t)r.bytes);
-    free(r.bytes);
+    byReal.erase((uintptr_t)r.bytes);
+    VideoMemory::instance().release(r.bytes);
     r.bytes = nb;
     r.sx = nsx;
     r.sy = nsy;
@@ -610,11 +693,8 @@ void Executor::yoreRootlessSyncFrame(WindowPeek w)
     r.rowBytes = newRowBytes;
     r.fl = r.gx - r.sx;
     r.ft = r.gy - r.sy;
-    r.biased = biasedAddr(r);
-    byBiased[r.biased] = &r;
-    byReal[(uint32_t)(uintptr_t)r.bytes] = &r;
-    if(!r.screenBacked)
-        setPortWinBuf(w, r.biased, r.rowBytes);
+    byReal[(uintptr_t)r.bytes] = &r;
+    bias(r, w);
 
     publishGeometry(r);
     markFullDirty(r);
@@ -656,6 +736,7 @@ void Executor::yoreRootlessGrowPreview(WindowPeek w, const Rect *content)
 {
     if(!yoreRootlessEnabled())
         return;
+    Lock lock(windowsMutex);
     uint32_t seq = table.seq;
     atomicStore(&table.seq, seq + 1);
     table.growHwnd = 0;
@@ -671,10 +752,11 @@ void Executor::yoreRootlessGrowPreview(WindowPeek w, const Rect *content)
                 content->right + rec.sx + rec.sw - rec.gx - rec.cw,
                 content->bottom + rec.sy + rec.sh - rec.gy - rec.ch
             };
-            table.growHwnd = winKey(w);
+            table.growHwnd = windowId(w);
         }
     }
     atomicStore(&table.seq, seq + 2);
+    tellChanged();
 }
 
 void Executor::yoreRootlessPublish()
@@ -682,6 +764,7 @@ void Executor::yoreRootlessPublish()
     if(!yoreRootlessEnabled())
         return;
 
+    Lock lock(windowsMutex);
     uint32_t seq = table.seq;
     atomicStore(&table.seq, seq + 1); /* odd: writing */
 
@@ -693,7 +776,7 @@ void Executor::yoreRootlessPublish()
     table.mbarHeight = LM(MBarHeight);
     if(vdriver)
     {
-        table.screenBuf = (uint32_t)(uintptr_t)vdriver->framebuffer();
+        table.screenBuf = (uint32_t)(uintptr_t)vdriver->framebuffer(); /* wasm only */
         table.screenRowBytes = (uint32_t)vdriver->rowBytes();
     }
     uint32_t mcount = (uint32_t)std::min<size_t>(openMenus.size(), 8);
@@ -707,11 +790,11 @@ void Executor::yoreRootlessPublish()
     table.menuCount = mcount;
 
     WindowPtr front = FrontWindow();
-    table.frontHwnd = front ? winKey((WindowPeek)front) : 0;
+    table.frontHwnd = front ? windowId((WindowPeek)front) : 0;
 
     int z = 0;
     uint32_t count = 0;
-    std::vector<uint32_t> seen;
+    std::vector<uintptr_t> seen;
     seen.reserve(byWin.size());
     for(WindowPeek wp = LM(WindowList); wp; wp = WINDOW_NEXT_WINDOW(wp))
     {
@@ -750,30 +833,34 @@ void Executor::yoreRootlessPublish()
      * buffers and clear their slots so the host drops the ghost windows. */
     if(seen.size() != byWin.size())
     {
-        std::vector<uint32_t> dead;
+        std::vector<uintptr_t> dead;
         for(const auto &kv : byWin)
             if(std::find(seen.begin(), seen.end(), kv.first) == seen.end())
                 dead.push_back(kv.first);
-        for(uint32_t k : dead)
+        for(uintptr_t k : dead)
             dropRecordNoPort(k);
     }
 
     atomicStore(&table.seq, seq + 2); /* even: stable */
+    tellChanged();
 }
 
-bool Executor::yoreRootlessIsWinBuf(uint32_t baseAddr)
+bool Executor::yoreRootlessIsWinBuf(uintptr_t baseAddr)
 {
-    if(byBiased.empty())
+    if(byReal.empty())
         return false;
-    return byBiased.find(baseAddr) != byBiased.end()
+    return isNowhere(baseAddr) || byBiased.find(baseAddr) != byBiased.end()
         || byReal.find(baseAddr) != byReal.end();
 }
 
-bool Executor::yoreRootlessNoteDirty(uint32_t baseAddr, int top, int left,
+bool Executor::yoreRootlessNoteDirty(uintptr_t baseAddr, int top, int left,
                                    int bottom, int right)
 {
-    if(byBiased.empty())
+    if(byReal.empty())
         return false;
+    if(isNowhere(baseAddr))
+        return true;
+    Lock lock(windowsMutex);
     BufRec *rp = nullptr;
     bool localCoords = false;
     if(auto it = byBiased.find(baseAddr); it != byBiased.end())
@@ -824,6 +911,7 @@ bool Executor::yoreRootlessNoteDirty(uint32_t baseAddr, int top, int left,
         s.db = std::max(s.db, bottom);
     }
     atomicStore(&s.dirtySeq, seq + 1);
+    tellChanged();
     return true;
 }
 
@@ -831,6 +919,7 @@ void Executor::yoreRootlessScreenDamaged(int top, int left, int bottom, int righ
 {
     if(!yoreRootlessEnabled() || byWin.empty())
         return;
+    Lock lock(windowsMutex);
     /* Screen-backed windows draw their CONTENT straight onto screenBits;
      * without this, a guest draw (a QD draw to the screen, or a direct
      * screen-memory smash caught by refresh mode — MacPaint brush strokes)
@@ -845,6 +934,7 @@ void Executor::yoreRootlessScreenDamaged(int top, int left, int bottom, int righ
         expandScreenBacked(r, left - r.sx, top - r.sy,
                            right - r.sx, bottom - r.sy);
     }
+    tellChanged();
 }
 
 /* Mirror a control erase from a 1-bit offscreen owner port into the
@@ -911,7 +1001,7 @@ YoreFrameRedirect::YoreFrameRedirect(WindowPeek w)
      * the content crop so frame pixels survive. */
 
     PixMapHandle pm = CPORT_PIXMAP_X_NO_ASSERT((CGrafPtr)LM(WMgrCPort));
-    savedBase_ = (void *)(uintptr_t)(uint32_t)(uintptr_t)(char *)PIXMAP_BASEADDR(pm);
+    savedBase_ = (void *)(char *)PIXMAP_BASEADDR(pm);
     savedRowBytes_ = (*pm)->rowBytes.get();
     savedPixelSize_ = PIXMAP_PIXEL_SIZE(pm);
     savedBounds_ = PIXMAP_BOUNDS(pm);
@@ -920,7 +1010,7 @@ YoreFrameRedirect::YoreFrameRedirect(WindowPeek w)
      * bounds-based addressing maps struct top-left → buffer[0], and the
      * bounds/visRgn clip in StdRgn covers the whole buffer even where the
      * struct hangs off the screen (Platinum chrome at screen edges). */
-    PIXMAP_BASEADDR(pm) = (Ptr)(uintptr_t)(uint32_t)(uintptr_t)r.bytes;
+    PIXMAP_BASEADDR(pm) = (Ptr)r.bytes;
     (*pm)->rowBytes = (int16_t)(r.rowBytes | (savedRowBytes_ & 0xC000));
     Rect structBounds;
     structBounds.top = r.sy;
@@ -980,6 +1070,7 @@ void Executor::yoreRootlessMenuOpen(Rect r)
 {
     if(!yoreRootlessEnabled())
         return;
+    Lock lock(windowsMutex);
     /* The Menu Manager reports the INTERIOR rect; the frame and drop
      * shadow draw just outside it (same −1/+2 inflation upstream's
      * wayland rootless applies). Clamp to the screen so the host blit
@@ -996,6 +1087,7 @@ void Executor::yoreRootlessMenuClose()
 {
     if(!yoreRootlessEnabled())
         return;
+    Lock lock(windowsMutex);
     if(!openMenus.empty())
         openMenus.pop_back();
     yoreRootlessPublish();
@@ -1054,8 +1146,7 @@ void Executor::yoreRootlessDrainInput(IEventListener *listener)
 void Executor::yoreRootlessSetCursor(const char *data, const uint16_t mask[16],
                                    int hotX, int hotY)
 {
-    if(!yoreRootlessEnabled())
-        return;
+    Lock lock(windowsMutex);
     const uint8_t *d = (const uint8_t *)data;
     const uint8_t *m = (const uint8_t *)mask;
     uint32_t *dst = table.cursorPixels;
@@ -1075,25 +1166,29 @@ void Executor::yoreRootlessSetCursor(const char *data, const uint16_t mask[16],
     table.cursorHotY = hotY;
     uint32_t seq = atomicLoad(&table.cursorSeq);
     atomicStore(&table.cursorSeq, seq + 1);
+    tellChanged();
 }
 
 void Executor::yoreRootlessSetCursorVisible(bool visible)
 {
-    if(!yoreRootlessEnabled())
-        return;
+    Lock lock(windowsMutex);
     atomicStore(&table.cursorVisible, visible ? 1 : 0);
     uint32_t seq = atomicLoad(&table.cursorSeq);
     atomicStore(&table.cursorSeq, seq + 1);
+    tellChanged();
 }
+
+static void settleMoves();
 
 void Executor::yoreRootlessHandleRaise()
 {
     if(!yoreRootlessEnabled())
         return;
+    settleMoves();
     uint32_t h = __atomic_exchange_n(&pendingRaise, 0, __ATOMIC_ACQ_REL);
-    if(!h || !byWin.count(h))
+    WindowPtr w = (WindowPtr)windowOf(h);
+    if(!w)
         return;
-    WindowPtr w = (WindowPtr)(uintptr_t)h;
     if(w == FrontWindow())
         return;
     /* Don't yank a (likely modal) dialog out from under ModalDialog's
@@ -1123,6 +1218,151 @@ bool Executor::yoreRootlessTakeScreenSizeRequest(int *w, int *h)
     return true;
 }
 
+/* ── hostwindows ───────────────────────────────────────────────────────── */
+
+namespace
+{
+struct Move
+{
+    int left, top;
+    uint32_t number;
+};
+std::unordered_map<uint32_t, Move> pendingMoves; /* by window id */
+uint32_t lastMove = 0;
+}
+
+static void settleMoves()
+{
+    Lock lock(windowsMutex);
+    auto moves = std::move(pendingMoves);
+    pendingMoves.clear();
+    for(const auto& [id, move] : moves)
+    {
+        WindowPeek w = windowOf(id);
+        if(!w)
+            continue;
+        BufRec &r = byWin.at(winKey(w));
+        r.moves = move.number;
+        MoveWindow((WindowPtr)w, move.left + r.fl, move.top + r.ft, false);
+        /* The front end hears of it even when nothing moved. */
+        tellChanged();
+    }
+}
+
+void hostwindows::Bounds::add(const Bounds& other)
+{
+    if(other.empty())
+        return;
+    if(empty())
+        *this = other;
+    else
+        *this = { std::min(left, other.left), std::min(top, other.top),
+                  std::max(right, other.right), std::max(bottom, other.bottom) };
+}
+
+void hostwindows::enable(std::function<void()> tell)
+{
+    requested = true;
+    changed = std::move(tell);
+}
+
+int hostwindows::menuBarHeight()
+{
+    Lock lock(windowsMutex);
+    return (int)table.mbarHeight;
+}
+
+hostwindows::Snapshot hostwindows::look()
+{
+    Lock lock(windowsMutex);
+    Snapshot all;
+    all.menuBarHeight = table.mbarHeight;
+    for(uint32_t i = 0; i < table.menuCount; i++)
+        all.menus.push_back({ table.menus[i].l, table.menus[i].t,
+                              table.menus[i].r, table.menus[i].b });
+    all.grown = table.growHwnd;
+    all.growing = { table.growRect.l, table.growRect.t,
+                    table.growRect.r, table.growRect.b };
+
+    std::vector<std::pair<int, const BufRec *>> shown;
+    for(const auto& [key, r] : byWin)
+        if(table.wins[r.slot].flags & 1)
+            shown.emplace_back(table.wins[r.slot].zorder, &r);
+    std::sort(shown.begin(), shown.end());
+
+    for(const auto& [order, record] : shown)
+    {
+        const BufRec &r = *record;
+        WinSlot &s = table.wins[r.slot];
+        HostWindow w;
+        w.id = s.hwnd;
+        w.strip = (s.flags & 4) != 0;
+        w.closable = WINDOW_GO_AWAY_FLAG(r.w);
+        w.modal = WINDOW_KIND(r.w) == dialogKind && !w.closable;
+        w.frame = { r.sx, r.sy, r.sx + r.sw, r.sy + r.sh };
+        w.moves = r.moves;
+        w.title.assign((const char *)s.title + 1, s.title[0]);
+        uint32_t seq = atomicLoad(&s.dirtySeq);
+        if(seq != atomicLoad(&s.dirtyAck))
+        {
+            w.drawn = { s.dl, s.dt, s.dr, s.db };
+            atomicStore(&s.dirtyAck, seq);
+        }
+        all.windows.push_back(std::move(w));
+    }
+    return all;
+}
+
+bool hostwindows::copy(uint32_t id, int width, int height, const Bounds& part,
+                       uint32_t *to)
+{
+    Lock lock(windowsMutex);
+    WindowPeek w = windowOf(id);
+    if(!w)
+        return false;
+    const BufRec &r = byWin.at(winKey(w));
+    if(r.sw != width || r.sh != height || part.left < 0 || part.top < 0
+       || part.right > r.sw || part.bottom > r.sh)
+        return false;
+    for(int y = part.top; y < part.bottom; y++)
+    {
+        const uint8_t *from = r.bytes + (size_t)y * r.rowBytes + (size_t)part.left * 4;
+        for(int x = part.left; x < part.right; x++, from += 4)
+            *to++ = 0xFF000000u | from[1] << 16 | from[2] << 8 | from[3];
+    }
+    return true;
+}
+
+hostwindows::Cursor hostwindows::cursor()
+{
+    Lock lock(windowsMutex);
+    Cursor c;
+    c.changes = table.cursorSeq;
+    c.visible = table.cursorVisible != 0;
+    c.hotX = table.cursorHotX;
+    c.hotY = table.cursorHotY;
+    std::copy(std::begin(table.cursorPixels), std::end(table.cursorPixels), c.pixels);
+    return c;
+}
+
+void hostwindows::raised(uint32_t id)
+{
+    __atomic_store_n(&pendingRaise, id, __ATOMIC_RELEASE);
+}
+
+uint32_t hostwindows::moved(uint32_t id, int left, int top)
+{
+    Lock lock(windowsMutex);
+    pendingMoves[id] = { left, top, ++lastMove };
+    return lastMove;
+}
+
+void hostwindows::settle()
+{
+    settleMoves();
+}
+
+#ifdef EMSCRIPTEN
 extern "C" {
 YORE_EXPORT uint32_t yore_rootless_table(void)
 {
@@ -1133,3 +1373,4 @@ YORE_EXPORT uint32_t yore_rootless_ring(void)
     return (uint32_t)(uintptr_t)&ring;
 }
 }
+#endif

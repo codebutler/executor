@@ -12,26 +12,24 @@
  *
  * These routines will only work on machines that support IEEE floating point.
  * 
- * FIXME: The current code assumes that ieee_t is a long double implemented as IEEE
- *        80 bit floating point (possibly padded at the end).
- *        This will not work on PowerPC or ARM, and not on MSVC either.
- *
- *          Possible solutions:
- *          * Use IEEE 64 bit double and live with the loss of precision.
- *          * Use whatever "long double" is and use frexp/ldexp for conversion
- *          * Use __float128 where available
- *          * Use boost multiprecision to do it with the right precision. 
+ * An ieee_t is whatever a long double is: 80 bits on x86, 128 on 64-bit ARM
+ * Linux and WebAssembly, 64 on macOS and with MSVC. Only the first has the
+ * layout of an x80_t; for the others the value is taken apart. One of 64 bits
+ * loses precision, and range.
  */
 
 #include <string.h>
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <sane/float.h>
 
 namespace Executor
 {
+constexpr bool ieee_t_is_x80 = std::numeric_limits<ieee_t>::digits == 64;
+
 inline ieee_t x80_to_ieee(const x80_t *x)
 {
-    ieee_t retval;
-
     uint64_t mant = x->mantissa;
     uint16_t exp = x->sgn_and_exp;
 
@@ -42,19 +40,25 @@ inline ieee_t x80_to_ieee(const x80_t *x)
     if((exp & 0x7FFF) == 0x7FFF)
         mant |= 1LL<<63;
 
-    if constexpr(sizeof(ieee_t) >= 10) // ASSUME for now that this is the right kind of extended FP
+    if constexpr(ieee_t_is_x80)
     {
+        ieee_t retval = 0;
         memcpy(&retval, &mant, 8);
         memcpy((char *)&retval + 8, &exp, 2);
+        return retval;
     }
-    else if constexpr(sizeof(ieee_t) == 8)
+    else
     {
-        uint64_t bits = 0;
-        bits |= uint64_t(exp >> 4ULL) << 52ULL;
-        bits |= (mant & ~(1ULL << 63ULL)) >> 11;
-        std::memcpy(&retval, &bits, 8);
+        ieee_t magnitude;
+        if((exp & 0x7FFF) != 0x7FFF)
+            /* Without an exponent it is as small as with the smallest one. */
+            magnitude = std::ldexp((ieee_t)mant, std::max(exp & 0x7FFF, 1) - 16383 - 63);
+        else if(mant << 1)
+            magnitude = std::numeric_limits<ieee_t>::quiet_NaN();
+        else
+            magnitude = std::numeric_limits<ieee_t>::infinity();
+        return exp & 0x8000 ? -magnitude : magnitude;
     }
-    return retval;
 }
 
 inline void ieee_to_x80(ieee_t n, x80_t *x)
@@ -62,23 +66,34 @@ inline void ieee_to_x80(ieee_t n, x80_t *x)
     uint64_t mant;
     uint16_t exp;
 
-    if constexpr(sizeof(ieee_t) >= 10) // ASSUME for now that this is the right kind of extended FP
+    if constexpr(ieee_t_is_x80)
     {
         memcpy(&mant, &n, 8);
         memcpy(&exp, (char *)&n + 8, 2);
     }
-    else if constexpr(sizeof(ieee_t) == 8)
+    else
     {
-        uint64_t bits;
-        memcpy(&bits, &n, 8);
-
-        exp = (bits >> 52ULL) << 4ULL;
-        mant = (bits & ((1ULL << 52ULL) - 1)) << 11;
-
-        if((exp & 0x7FFF) == 0)
-            ;
+        if(std::isnan(n))
+            mant = 3ULL << 62, exp = 0x7FFF;
+        else if(std::isinf(n))
+            mant = 1ULL << 63, exp = 0x7FFF;
+        else if(n == 0)
+            mant = 0, exp = 0;
         else
-            mant |= 1ULL << 63;
+        {
+            int e;
+            ieee_t fraction = std::frexp(std::fabs(n), &e); /* 0.5 up to 1 */
+            /* What is too small for the first bit to be set has fewer. */
+            const int bits = std::min(64, 64 + e - 1 + 16383 - 1);
+            fraction = std::rint(std::ldexp(fraction, bits));
+            if(fraction >= std::ldexp((ieee_t)1, 64))
+                mant = 1ULL << 63, e++;
+            else
+                mant = (uint64_t)fraction;
+            exp = mant >> 63 ? std::max(e - 1 + 16383, 1) : 0;
+        }
+        if(std::signbit(n))
+            exp |= 0x8000;
     }
 
     x->mantissa = mant;

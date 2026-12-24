@@ -188,6 +188,7 @@ std::string Executor::ROMlib_ConfigurationFolder;
 static std::string ROMlib_SystemFolder;
 fs::path Executor::ROMlib_DirectoryMap;
 static std::string ROMlib_MacVolumes;
+static std::string ROMlib_LocalVolume;
 std::string Executor::ROMlib_ScreenDumpFile;
 static std::string ROMlib_OffsetFile;
 
@@ -430,6 +431,7 @@ void Executor::InitPaths()
     ROMlib_SystemFolder = initpath("SystemFolder", "~/.executor/System Folder");
     ROMlib_DirectoryMap = initpath("ExecutorDirectoryMap", "~/.executor/cnidmap");
     ROMlib_MacVolumes = initpath("MacVolumes", "~/.executor/images");
+    ROMlib_LocalVolume = initpath("LocalVolume", "");
     ROMlib_ScreenDumpFile = initpath("ScreenDumpFile", "/tmp/excscrn*.tif");
     ROMlib_OffsetFile = initpath("OffsetFile", "~/.executor/offset_file");
     ROMlib_PrintersIni = initpath("PrintersIni", "~/.executor/printers.ini");
@@ -517,7 +519,7 @@ void Executor::ROMlib_fileinit() /* INTERNAL */
 
     parse_offset_file();
     ROMlib_hfsinit();
-    MountLocalVolumes();
+    MountLocalVolumes(ROMlib_LocalVolume);
 
     MountMacVolumes(ROMlib_MacVolumes);
 

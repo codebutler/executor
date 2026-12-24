@@ -37,7 +37,7 @@ function(add_compilefail_tests filename)
 endfunction()
 
 set(NATIVE_TEST_SOURCES
-        files_internal.cpp guestvalues.cpp cpu.cpp windowgrow.cpp
+        files_internal.cpp guestvalues.cpp cpu.cpp windowgrow.cpp windowfar.cpp
         platinum.cpp sane.cpp
     )
 
