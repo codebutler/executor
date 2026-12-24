@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 
+struct wl_callback;
 struct wl_data_device;
 struct wl_data_device_manager;
 struct wl_data_offer;
@@ -44,6 +45,8 @@ public:
     /* The last thing the user did, by which the compositor knows that the
      * program may copy. */
     uint32_t serial = 0;
+    /* A window of the program has the keyboard. */
+    bool focused = false;
 
 private:
     friend struct ClipboardEvents;
@@ -58,6 +61,7 @@ private:
     std::string ownKind_;
     unsigned copies_ = 0;
     wl_data_source *source_ = nullptr;
+    wl_callback *taken_ = nullptr; /* answers when the last copy was heard of */
     std::shared_ptr<const std::string> copied_;
 
     struct Offer

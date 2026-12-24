@@ -98,6 +98,16 @@ else()
 
     gtest_discover_tests(tests)
 
+    if(TARGET front-end-wayland-windows)
+        pkg_check_modules(WaylandServer IMPORTED_TARGET wayland-server)
+        if(WaylandServer_FOUND)
+            add_executable(clipboard-tests clipboard.cpp)
+            target_link_libraries(clipboard-tests
+                gtest_main front-end-wayland-windows PkgConfig::WaylandClient PkgConfig::WaylandServer)
+            gtest_discover_tests(clipboard-tests)
+        endif()
+    endif()
+
     add_compilefail_tests(guestvalues.compfail.cpp)
 
     set_property(DIRECTORY
