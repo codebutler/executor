@@ -50,7 +50,7 @@ void AppleDoubleItemFactory::clearName(const fs::path& newPath)
         if(!fs::exists(fs::symlink_status(adpath)))
             continue;
         if(isLeftOver(adpath))
-            setAside(adpath);
+            setAside(adpath, newPath);
         else if(scheme == AppleDoubleScheme::percent)
             throw OSErrorException(dupFNErr);   // this one could never get a type
     }
@@ -111,7 +111,11 @@ void AppleDoubleItemFactory::addParts(const fs::path& path, const ItemInfo& info
 
         fs::path adpath = makeADPath(AppleDoubleScheme::percent, path);
         if(fs::is_regular_file(adpath) && fs::file_size(adpath) == 0)
-            setAside(adpath);
+            setAside(adpath, path);
+        // Who may not read the file may not read its resources either.
+        boost::system::error_code ec;
+        fs::permissions(tempPath,
+            (fs::status(path).permissions() & fs::perms(0666)) | fs::owner_read | fs::owner_write, ec);
         renameWithoutReplacing(tempPath, adpath);
     }
     catch(...)
@@ -120,6 +124,14 @@ void AppleDoubleItemFactory::addParts(const fs::path& path, const ItemInfo& info
         fs::remove(tempPath, ec);   // it is ours
         throw;
     }
+}
+
+/** Everybody who has the file open shares it: the last one closes it, and hears
+    what the host has to say then. */
+static void letGo(std::shared_ptr<AppleSingleDoubleFile> file)
+{
+    if(file.use_count() == 1)
+        file->close();
 }
 
 AppleDoubleFileItem::AppleDoubleFileItem(AppleDoubleScheme scheme, ItemCache& itemcache, CNID parID, CNID cnid, fs::path p, mac_string_view name)
@@ -162,7 +174,9 @@ ItemInfo AppleDoubleFileItem::getInfo()
 void AppleDoubleFileItem::setInfo(ItemInfo info)
 {
     FileItem::setInfo(info);
-    access()->write(9, 0, &info, sizeof(info.file));
+    auto file = access();
+    file->write(9, 0, &info, sizeof(info.file));
+    letGo(std::move(file));
 }
 
 void AppleDoubleFileItem::deleteItem()
@@ -237,7 +251,9 @@ ItemInfo AppleSingleFileItem::getInfo()
 void AppleSingleFileItem::setInfo(ItemInfo info)
 {
     FileItem::setInfo(info);
-    access()->write(9, 0, &info, sizeof(info.file));
+    auto file = access();
+    file->write(9, 0, &info, sizeof(info.file));
+    letGo(std::move(file));
 }
 
 AppleSingleDoubleFile::AppleSingleDoubleFile(std::unique_ptr<OpenFile> aFile)
@@ -316,113 +332,151 @@ void AppleSingleDoubleFile::reserve(size_t end)
     }
 }
 
-AppleSingleDoubleFile::EntryDescriptorIterator AppleSingleDoubleFile::setEOFCommon(uint32_t entryId, size_t sz, bool allowShrink)
+/** The entries are where `wanted` says from now on, or, when it throws, where they were. */
+void AppleSingleDoubleFile::writeHeader(const std::vector<EntryDescriptor>& wanted)
 {
-    // figure out which entry we are talking about,
-    // and insert a new one if necessary
-    auto p = findEntry(entryId);
-    bool added = false;
-
-    if(p == descriptors.end())
-    {
-        if(sz == 0)
-            return p;
-        p = descriptors.insert(p, EntryDescriptor{entryId, 0, 0});
-        added = true;
-    }
-    
-    // keep a record of the previous layout
-    auto oldDescriptors = descriptors;
-
-    // update EOF for selected entry
-    if(allowShrink || p->length < sz)
-        p->length = sz;
-
-    // update offsets for entries
-    uint32_t offset = 24 + 2 + sizeof(EntryDescriptor) * descriptors.size();
-    for(auto& desc : descriptors)
-    {
-        if(offset > desc.offset)
-        {
-            desc.offset = offset + 256;
-        }
-        else if(desc.offset - offset > 512)
-        {
-            desc.offset = offset + 256; 
-        }
-        offset = desc.offset + desc.length;
-    }
-
+    auto write = [this](const std::vector<EntryDescriptor>& entries) {
+        GUEST<uint16_t> n = entries.size();
+        std::vector<uint8_t> bytes(sizeof(n) + sizeof(EntryDescriptor) * entries.size());
+        memcpy(bytes.data(), &n, sizeof(n));
+        if(!entries.empty())
+            memcpy(bytes.data() + sizeof(n), entries.data(), bytes.size() - sizeof(n));
+        file->write(24, bytes.data(), bytes.size());
+    };
     try
     {
-    reserve(offset);
-
-    // shift data around.
-    // 
-    for(auto src = oldDescriptors.begin(), dst = descriptors.begin();
-        dst != descriptors.end(); ++src, ++dst)
-    {
-        uint32_t dstOffset = dst->offset;
-        uint32_t srcOffset = src->offset;        
-        if(dstOffset < srcOffset)
-        {
-            uint32_t n = std::min(dst->length, src->length);
-
-            while(n)
-            {
-                const uint32_t blockSize = 4096;
-                uint32_t n1 = std::min(blockSize, n);
-                uint8_t buf[blockSize];
-                file->read(srcOffset, buf, n1);
-                file->write(dstOffset, buf, n1);
-                srcOffset += n1;
-                dstOffset += n1;
-                n -= n1;
-            }
-        }
-    }
-
-    for(auto src = oldDescriptors.rbegin(), dst = descriptors.rbegin();
-        dst != descriptors.rend(); ++src, ++dst)
-    {
-        uint32_t dstOffset = dst->offset;
-        uint32_t srcOffset = src->offset;        
-        if(dstOffset > srcOffset)
-        {
-            uint32_t n = std::min(dst->length, src->length);
-            dstOffset += n;
-            srcOffset += n;
-            while(n)
-            {
-                const uint32_t blockSize = 4096;
-                uint32_t n1 = std::min(blockSize, n);
-                uint8_t buf[blockSize];
-                srcOffset -= n1;
-                dstOffset -= n1;
-                file->read(srcOffset, buf, n1);
-                file->write(dstOffset, buf, n1);
-                n -= n1;
-            }
-        }
-    }
-
-    // update headers
-    {
-        GUEST<uint16_t> n = descriptors.size();
-        file->write(24, &n, 2);
-        file->write(26, descriptors.data(), sizeof(EntryDescriptor) * n);
-    }
+        write(wanted);
     }
     catch(...)
     {
-        // The header still says what it said.
-        descriptors = oldDescriptors;
-        if(added)
-            descriptors.pop_back();
+        try
+        {
+            write(descriptors);
+        }
+        catch(...)
+        {
+        }
         throw;
     }
+    descriptors = wanted;
+}
 
-    return p;
+/** Gives an entry another length. Nothing the file still needs is written over: an
+    entry without the room where it is gets copied to where nothing lies, and only
+    when that is on the disk does the header say so. What fails before leaves the
+    file as it was. The old place is free then, for the next one that needs it. */
+AppleSingleDoubleFile::EntryDescriptorIterator AppleSingleDoubleFile::setEOFCommon(uint32_t entryId, size_t sz, bool allowShrink)
+{
+    auto p = findEntry(entryId);
+    const bool added = p == descriptors.end();
+    const size_t before = added ? 0 : uint32_t(p->length);
+    if(sz == before || (sz < before && !allowShrink))
+        return p;
+    const size_t index = p - descriptors.begin();
+
+    struct Extent { uint64_t begin, end; };
+    struct Move { uint64_t from, to, length; };
+    std::vector<Extent> taken;
+    std::vector<Move> moves;
+    for(const auto& desc : descriptors)
+    {
+        const uint64_t begin = uint32_t(desc.offset);
+        if(uint32_t(desc.length))
+            taken.push_back({ begin, begin + uint32_t(desc.length) });
+    }
+
+    auto wanted = descriptors;
+    if(added)
+        wanted.push_back(EntryDescriptor{entryId, 0, 0});
+    const uint64_t headerEnd = 24 + 2 + sizeof(EntryDescriptor) * wanted.size();
+    const uint64_t first = headerEnd + 256;     // the header may get longer
+
+    auto isFree = [&](uint64_t begin, uint64_t end) {
+        return std::none_of(taken.begin(), taken.end(),
+            [=](const Extent& e) { return begin < e.end && e.begin < end; });
+    };
+    auto findRoom = [&](uint64_t length) {
+        std::vector<uint64_t> places = { first };
+        for(const auto& e : taken)
+            if(e.end > first)
+                places.push_back(e.end);
+        std::sort(places.begin(), places.end());
+        // Behind the last one there is always room.
+        return *std::find_if(places.begin(), places.end(),
+            [&](uint64_t place) { return isFree(place, place + length); });
+    };
+
+    uint64_t end = 0;
+    for(size_t i = 0; i < wanted.size(); i++)
+    {
+        const uint64_t offset = uint32_t(wanted[i].offset), oldLength = uint32_t(wanted[i].length);
+        const uint64_t length = i == index ? sz : oldLength;
+
+        if(length > 0xFFFFFFFF)
+            throw OSErrorException(dskFulErr);
+        wanted[i].length = uint32_t(length);
+        if(length == 0)
+            continue;
+        if(offset >= headerEnd && oldLength
+            && (length <= oldLength || isFree(offset + oldLength, offset + length)))
+        {
+            if(length > oldLength)
+            {
+                taken.push_back({ offset + oldLength, offset + length });
+                end = std::max(end, offset + length);
+            }
+            continue;
+        }
+
+        const uint64_t place = findRoom(length);
+        if(place + length > 0xFFFFFFFF)
+            throw OSErrorException(dskFulErr);
+        taken.push_back({ place, place + length });
+        end = std::max(end, place + length);
+        if(oldLength)
+            moves.push_back({ offset, place, std::min(oldLength, length) });
+        wanted[i].offset = uint32_t(place);
+    }
+
+    reserve(end);
+
+    for(const auto& move : moves)
+    {
+        uint8_t buf[4096];
+        for(uint64_t done = 0; done < move.length; )
+        {
+            size_t n = file->read(move.from + done, buf, std::min<uint64_t>(sizeof(buf), move.length - done));
+            if(n == 0)
+                break;      // the file was cut off before
+            file->write(move.to + done, buf, n);
+            done += n;
+        }
+    }
+    if(!moves.empty())
+    {
+        file->flush();
+        if(added)
+        {
+            // What lay where the header gets longer is needed until this says otherwise.
+            writeHeader({ wanted.begin(), wanted.end() - 1 });
+            file->flush();
+        }
+    }
+    writeHeader(wanted);
+    if(!moves.empty())
+        file->flush();      // before something new gets the old places
+
+    return descriptors.begin() + index;
+}
+
+void AppleSingleDoubleFile::flush()
+{
+    file->flush();
+}
+
+void AppleSingleDoubleFile::close()
+{
+    file->close();
 }
 
 void AppleSingleDoubleFile::setEOF(uint32_t entryId, size_t sz)
@@ -461,6 +515,16 @@ AppleSingleDoubleFork::AppleSingleDoubleFork(std::shared_ptr<AppleSingleDoubleFi
 
 AppleSingleDoubleFork::~AppleSingleDoubleFork()
 {
+}
+
+void AppleSingleDoubleFork::flush()
+{
+    file->flush();
+}
+
+void AppleSingleDoubleFork::close()
+{
+    letGo(std::move(file));
 }
 
 size_t AppleSingleDoubleFork::getEOF()

@@ -27,6 +27,8 @@ public:
     virtual void setEOF(size_t sz) override;
     virtual size_t read(size_t offset, void *p, size_t n) override;
     virtual size_t write(size_t offset, void *p, size_t n) override;
+    virtual void flush() override;
+    virtual void close() override;
 };
 
 // NOTE:
@@ -75,7 +77,24 @@ MacResourceFork::MacResourceFork(fs::path path, create_t)
 
 MacResourceFork::~MacResourceFork()
 {
-    close(fd);
+    if(fd >= 0)
+        ::close(fd);
+}
+
+void MacResourceFork::flush()
+{
+    if(fsync(fd) != 0 && errno != EINVAL && errno != ENOTSUP)
+        throwHostError(errno);
+}
+
+void MacResourceFork::close()
+{
+    if(fd < 0)
+        return;
+    int result = ::close(fd);
+    fd = -1;
+    if(result != 0 && errno != EINTR)
+        throwHostError(errno);
 }
 
 size_t MacResourceFork::getEOF()
@@ -123,7 +142,10 @@ void MacResourceFork::setEOF(size_t sz)
 
 size_t MacResourceFork::read(size_t offset, void *p, size_t n)
 {
-    return fgetxattr(fd, XATTR_RESOURCEFORK_NAME, p, n, offset, 0);
+    ssize_t done = fgetxattr(fd, XATTR_RESOURCEFORK_NAME, p, n, offset, 0);
+    if(done < 0 && errno != ENOATTR)
+        throw OSErrorException(ioErr);
+    return done < 0 ? 0 : done;
 }
 
 size_t MacResourceFork::write(size_t offset, void *p, size_t n)

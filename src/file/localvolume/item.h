@@ -23,8 +23,10 @@ using CNID = int32_t;
     also when no directory listing of ours has it yet: that is dupFNErr. */
 void renameWithoutReplacing(const fs::path& from, const fs::path& to);
 
-/** Renames what is left there of a file that is gone, to a name that is free. */
-void setAside(const fs::path& path);
+/** Renames what is left there of a file that is gone, to a name that is free.
+    `file` is the one whose part it was: by its new name it may not become the
+    part of another file, such as the copy that an editor calls "file~". */
+void setAside(const fs::path& part, const fs::path& file);
 
 /** Moves a file and the other files that belong to it, or none of them.
     Never over the file `to`; an old part that is in the way is set aside. */

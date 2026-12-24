@@ -79,8 +79,7 @@ protected:
         path[0] = text.size();
         memcpy(path + 1, text.data(), text.size());
         spec = parent;
-        auto pb = block(path);
-        ASSERT_EQ(noErr, PBDirCreate(&pb, false));
+        ASSERT_EQ(noErr, createDir(path));
         ASSERT_TRUE(fs::is_directory(dir));
         write("first", "one");
         look();
@@ -131,6 +130,57 @@ protected:
         auto pb = block(name);
         return PBHCreate(&pb, false);
     }
+    OSErr createDir(StringPtr name)
+    {
+        auto pb = block(name);
+        return PBDirCreate(&pb, false);
+    }
+    OSErr remove(StringPtr name)
+    {
+        auto pb = block(name);
+        return PBHDelete(&pb, false);
+    }
+    INTEGER open(StringPtr name, bool resources)
+    {
+        auto pb = block(name);
+        pb.ioParam.ioPermssn = fsRdWrPerm;
+        EXPECT_EQ(noErr, resources ? PBHOpenRF(&pb, false) : PBHOpen(&pb, false));
+        return pb.ioParam.ioRefNum;
+    }
+    ParamBlockRec access(INTEGER refNum, INTEGER mode, Ptr buffer, LONGINT n)
+    {
+        ParamBlockRec pb;
+        memset(&pb, 0, sizeof(pb));
+        pb.ioParam.ioRefNum = refNum;
+        pb.ioParam.ioPosMode = mode;
+        pb.ioParam.ioBuffer = buffer;
+        pb.ioParam.ioReqCount = n;
+        return pb;
+    }
+    OSErr append(INTEGER refNum, char c, LONGINT n)
+    {
+        Ptr buffer = NewPtr(n);
+        memset(buffer, c, n);
+        auto pb = access(refNum, fsFromLEOF, buffer, n);
+        OSErr err = PBWrite(&pb, false);
+        DisposePtr(buffer);
+        return err;
+    }
+    std::string contents(INTEGER refNum)
+    {
+        const LONGINT most = 200000;
+        Ptr buffer = NewPtr(most);
+        auto pb = access(refNum, fsFromStart, buffer, most);
+        EXPECT_EQ(eofErr, PBRead(&pb, false));
+        std::string all((const char *)buffer, (LONGINT)pb.ioParam.ioActCount);
+        DisposePtr(buffer);
+        return all;
+    }
+    OSErr close(INTEGER refNum)
+    {
+        auto pb = access(refNum, 0, nullptr, 0);
+        return PBClose(&pb, false);
+    }
     OSErr rename(StringPtr name, StringPtr to)
     {
         auto pb = block(name);
@@ -158,7 +208,70 @@ TEST_F(HostFolder, renameKeepsAFileThatCameMeanwhile)
     EXPECT_EQ("one", read("third"));
 }
 
+TEST_F(HostFolder, aFolderThatStaysKeepsWhatIsInIt)
+{
+    ASSERT_EQ(noErr, createDir(PSTR("sub")));
+    write("sub/.rsrc", "mine");
+    EXPECT_EQ(fBsyErr, remove(PSTR("sub")));
+    EXPECT_EQ("mine", read("sub/.rsrc"));
+
+    fs::remove(dir / "sub" / ".rsrc");
+    fs::create_directory(dir / "sub" / ".rsrc");
+    write("sub/other", "mine too");
+    EXPECT_EQ(fBsyErr, remove(PSTR("sub")));
+    EXPECT_TRUE(fs::exists(dir / "sub" / ".rsrc"));
+
+    fs::remove(dir / "sub" / "other");
+    EXPECT_EQ(noErr, remove(PSTR("sub")));
+    EXPECT_FALSE(fs::exists(dir / "sub"));
+}
+
+// The parts of an AppleSingle file grow in turns, so that each is in the other's way.
+TEST_F(HostFolder, partsThatShareAFileStayWhole)
+{
+    write("first", std::string("\0\x05\x16\0\0\2\0\0", 8) + std::string(18, '\0'));
+    fs::rename(dir / "first", dir / "single");
+    // Its kind is known from the time the folder is read: this makes the Mac read it again.
+    ASSERT_EQ(noErr, create(PSTR("again")));
+
+    std::string data, resources;
+    INTEGER dataFork = open(PSTR("single"), false), resFork = open(PSTR("single"), true);
+    for(int i = 0; i < 12; i++)
+    {
+        const char c = 'a' + i, r = 'A' + i;
+        const int n = 3000 + 700 * i, m = 5000 - 300 * i;
+        ASSERT_EQ(noErr, append(dataFork, c, n));
+        ASSERT_EQ(noErr, append(resFork, r, m));
+        data.append(n, c);
+        resources.append(m, r);
+        ASSERT_EQ(data, contents(dataFork));
+        ASSERT_EQ(resources, contents(resFork));
+    }
+    EXPECT_EQ(noErr, close(dataFork));
+    EXPECT_EQ(noErr, close(resFork));
+
+    // What the file itself says, and not only what was remembered of it.
+    dataFork = open(PSTR("single"), false);
+    resFork = open(PSTR("single"), true);
+    EXPECT_EQ(data, contents(dataFork));
+    EXPECT_EQ(resources, contents(resFork));
+    EXPECT_EQ(noErr, close(dataFork));
+    EXPECT_EQ(noErr, close(resFork));
+}
+
 #ifndef __APPLE__
+TEST_F(HostFolder, whatIsSetAsideDoesNotGoToAnotherFile)
+{
+    EXPECT_EQ(noErr, info(PSTR("first"), true));
+    const std::string part = read("%first");
+    fs::rename(dir / "%first", dir / "%second");
+    write("second~", "mine");
+    EXPECT_EQ(noErr, create(PSTR("second")));
+    EXPECT_EQ(part, read("%second~2"));
+    EXPECT_FALSE(fs::exists(dir / "%second~"));
+    EXPECT_EQ("mine", read("second~"));
+}
+
 TEST_F(HostFolder, aFileKeepsItsOtherPart)
 {
     EXPECT_EQ(noErr, info(PSTR("first"), true));

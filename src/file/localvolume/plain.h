@@ -32,7 +32,8 @@ public:
     ~PlainDataFork();
 
     /** Returns once the data is on the disk, or throws. */
-    void flush();
+    virtual void flush() override;
+    virtual void close() override;
 
     virtual size_t getEOF() override;
     virtual void setEOF(size_t sz) override;

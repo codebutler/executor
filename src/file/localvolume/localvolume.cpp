@@ -648,7 +648,9 @@ void LocalVolume::PBClose(ParmBlkPtr pb)
     if(fcbx.file->dataWriteAccessRefNum == refNum)
         fcbx.file->dataWriteAccessRefNum = -1;
 
+    auto access = std::move(fcbx.access);
     fcbx = FCBExtension();
+    access->close();    // The file is closed for the program, whatever this says.
 }
 
 void LocalVolume::PBGetFPos(ParmBlkPtr pb)
@@ -746,6 +748,7 @@ void LocalVolume::PBCatMove(CMovePBPtr pb)
 
 void LocalVolume::PBFlushFile(ParmBlkPtr pb)
 {
+    getFCBX(pb->ioParam.ioRefNum).access->flush();
 }
 void LocalVolume::PBFlushVol(ParmBlkPtr pb)
 {

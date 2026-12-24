@@ -33,7 +33,7 @@ void BasiliskItemFactory::clearName(const fs::path& newPath)
     {
         fs::path part = newPath.parent_path() / folder / newPath.filename();
         if(fs::exists(fs::symlink_status(part)))
-            setAside(part);
+            setAside(part, newPath);
     }
 }
 
@@ -90,6 +90,8 @@ public:
         { return file ? file->read(offset, p, n) : 0; }
     virtual size_t write(size_t offset, void *p, size_t n) override
         { return toWrite().write(offset, p, n); }
+    virtual void flush() override { if(file) file->flush(); }
+    virtual void close() override { if(file) file->close(); }
 };
 }
 
@@ -118,7 +120,9 @@ void BasiliskFileItem::setInfo(ItemInfo info)
     fs::path finf = path().parent_path() / ".finf" / path().filename();
 
     FileItem::setInfo(info);
-    BasiliskPart(finf, fsRdWrPerm).write(0, &info, sizeof(info.file));
+    BasiliskPart part(finf, fsRdWrPerm);
+    part.write(0, &info, sizeof(info.file));
+    part.close();
 }
 
 void BasiliskFileItem::deleteItem()

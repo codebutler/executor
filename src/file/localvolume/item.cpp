@@ -52,23 +52,28 @@ void Executor::renameWithoutReplacing(const fs::path& from, const fs::path& to)
     fs::rename(from, to);
 }
 
-void Executor::setAside(const fs::path& path)
+void Executor::setAside(const fs::path& part, const fs::path& file)
 {
-    for(int i = 1; ; i++)
+    for(int i = 1; i <= 100; i++)
     {
-        fs::path other = path;
-        other += i == 1 ? "~" : "~" + std::to_string(i);
+        const std::string suffix = i == 1 ? "~" : "~" + std::to_string(i);
+        fs::path other = part, itsFile = file;
+        other += suffix;
+        itsFile += suffix;
+        if(fs::exists(fs::symlink_status(itsFile)))
+            continue;
         try
         {
-            renameWithoutReplacing(path, other);
+            renameWithoutReplacing(part, other);
             return;
         }
         catch(const OSErrorException& e)
         {
-            if(e.code != dupFNErr || i == 100)
+            if(e.code != dupFNErr)
                 throw;
         }
     }
+    throw OSErrorException(dupFNErr);
 }
 
 void Executor::moveTogether(const fs::path& from, const fs::path& to, const std::vector<FilePart>& parts)
@@ -85,7 +90,7 @@ void Executor::moveTogether(const fs::path& from, const fs::path& to, const std:
                 continue;
             fs::create_directory(part.to.parent_path());
             if(fs::exists(fs::symlink_status(part.to)))
-                setAside(part.to);
+                setAside(part.to, to);
             renameWithoutReplacing(part.from, part.to);
             moved.push_back(part);
         }
@@ -222,10 +227,25 @@ ItemPtr DirectoryItem::resolve(int index, bool includeDirectories)
 void DirectoryItem::deleteItem()
 {
     boost::system::error_code ec;
-    fs::remove(path() / ".rsrc", ec);
-    fs::remove(path() / ".finf", ec);       // TODO: individual ItemFactories should provide this info
+    std::vector<fs::path> ours;
 
-    fs::remove(path(), ec);
+    // Nothing in there goes before it is certain that the folder can go.
+    // TODO: individual ItemFactories should provide this info
+    fs::directory_iterator it(path(), ec), end;
+    for(; !ec && it != end; it.increment(ec))
+    {
+        const fs::path p = it->path();
+        if((p.filename() != ".rsrc" && p.filename() != ".finf")
+            || fs::symlink_status(p).type() != fs::directory_file || !fs::is_empty(p))
+            throw OSErrorException(fBsyErr);
+        ours.push_back(p);
+    }
+    if(!ec)
+    {
+        for(const auto& p : ours)
+            fs::remove(p, ec);
+        fs::remove(path(), ec);
+    }
 
     if(ec)
     {

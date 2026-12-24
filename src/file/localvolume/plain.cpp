@@ -41,8 +41,18 @@ PlainDataFork::PlainDataFork(fs::path path, create_t)
 PlainDataFork::~PlainDataFork()
 {
     if(fd > 0)
-        close(fd);
+        ::close(fd);
     //std::cout << "CLOSING FILE: " << fd << std::endl;
+}
+
+void PlainDataFork::close()
+{
+    if(fd <= 0)
+        return;
+    int result = ::close(fd);
+    fd = -1;
+    if(result != 0 && errno != EINTR)
+        throwHostError(errno);
 }
 
 void PlainDataFork::flush()

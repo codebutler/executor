@@ -80,6 +80,7 @@ class AppleSingleDoubleFile
     using EntryDescriptorIterator = std::vector<EntryDescriptor>::iterator;
     EntryDescriptorIterator findEntry(uint32_t entryId);
     void reserve(size_t end);
+    void writeHeader(const std::vector<EntryDescriptor>& wanted);
     EntryDescriptorIterator setEOFCommon(uint32_t entryId, size_t sz, bool allowShrink);
 
 public:
@@ -98,6 +99,8 @@ public:
     void setEOF(uint32_t entryId, size_t sz);
     size_t read(uint32_t entryId, size_t offset, void *p, size_t n);
     size_t write(uint32_t entryId, size_t offset, void *p, size_t n);
+    void flush();
+    void close();
 };
 
 class AppleSingleDoubleFork : public OpenFile
@@ -113,5 +116,7 @@ public:
     virtual void setEOF(size_t sz) override;
     virtual size_t read(size_t offset, void *p, size_t n) override;
     virtual size_t write(size_t offset, void *p, size_t n) override;
+    virtual void flush() override;
+    virtual void close() override;
 };
 } // namespace Executor
