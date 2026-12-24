@@ -474,7 +474,8 @@ void Executor::C_CloseResFile(INTEGER rn)
 }
 
 static INTEGER
-already_open_res_file(GUEST<INTEGER> swapped_vref, GUEST<LONGINT> swapped_file_num)
+already_open_res_file(GUEST<INTEGER> swapped_vref, GUEST<LONGINT> swapped_file_num,
+                      bool towrite)
 {
     resmaphand map;
     fcbrec *fcbp;
@@ -488,7 +489,8 @@ already_open_res_file(GUEST<INTEGER> swapped_vref, GUEST<LONGINT> swapped_file_n
     {
         VCB *vptr;
         vptr = fcbp->fcvptr;
-        if(vptr->vcbVRefNum == swapped_vref && (fcbp->fcflags & fcfisres))
+        if(vptr->vcbVRefNum == swapped_vref && (fcbp->fcflags & fcfisres)
+           && (!towrite || (fcbp->fcflags & fcwriteperm)))
             retval = (*map)->resfn;
     }
     EWALKMAP()
@@ -534,12 +536,15 @@ INTEGER Executor::C_HOpenResFile(INTEGER vref, LONGINT dirid, ConstStringPtr fn,
         cpb.hFileInfo.ioFDirIndex = 0;
         cpb.hFileInfo.ioDirID = dirid;
         if((ROMlib_setreserr(PBGetCatInfo(&cpb, 0))) == noErr
-           && perm > fsRdPerm)
+           && perm != fsRdPerm)
         {
+            /* Whoever may write gets the map there is: of two, one would not
+               know what the other changes. With fsCurPerm that is only one that
+               can be saved: there may be one that is open to read. */
             INTEGER fref;
 
             fref = already_open_res_file(pbr.volumeParam.ioVRefNum,
-                                         cpb.hFileInfo.ioDirID);
+                                         cpb.hFileInfo.ioDirID, perm == fsCurPerm);
             if(fref != -1)
             {
                 LM(CurMap) = fref;

@@ -15,6 +15,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <utility>
+#include <vector>
 
 using namespace Executor;
 
@@ -368,17 +370,80 @@ static OSErr datalength(resmaphand map, resref *rr, LONGINT eof, LONGINT *np)
 }
 
 template<typename Fn>
-static OSErr eachresource(resmaphand map, Fn fn)
+static OSErr eachresource(const std::vector<resref *>& all, Fn fn)
+{
+    for(resref *rr : all)
+        if(OSErr err = fn(rr))
+            return err;
+    return noErr;
+}
+
+/* savedmap: the map that the file has now, locked, or nullptr when it can't be read */
+static resmaphand savedmap(INTEGER fn, const reshead& head)
+{
+    if(head.maplen < (LONGINT)(sizeof(resmap) + sizeof(INTEGER)))
+        return nullptr;
+    resmaphand saved = (resmaphand)NewHandle(head.maplen);
+    if(MemError() != noErr)
+        return nullptr;
+    HLock((Handle)saved);
+    if(readat(fn, head.rmapoff, head.maplen, (Ptr)*saved) == noErr
+       && (*saved)->typoff >= (INTEGER)sizeof(resmap)
+       && (*saved)->typoff <= head.maplen - (LONGINT)sizeof(INTEGER))
+        return saved;
+    DisposeHandle((Handle)saved);
+    return nullptr;
+}
+
+/* savedoffset: where the file says that the data of this resource is, for one that
+   WriteResource has put behind all else since the file was saved; NOWHERE when the
+   file does not know it */
+static LONGINT savedoffset(resmaphand saved, ResType type, INTEGER id)
 {
     INTEGER i, j;
     typref *tr;
     resref *rr;
 
-    WALKTANDR(map, i, tr, j, rr)
-    if(OSErr err = fn(rr))
-        return err;
+    WALKTANDR(saved, i, tr, j, rr)
+    if(tr->rtyp == type && rr->rid == id)
+        return B3TOLONG(rr->doff);
     EWALKTANDR(tr, rr)
-    return noErr;
+    return NOWHERE;
+}
+
+/* indiskorder: the resources of a map as their data lies in the file, new ones last.
+   The file may be open a second time, to read, with a map of its own: what does not
+   change should be where that one says. The map must be locked. */
+static std::vector<resref *> indiskorder(resmaphand map, const reshead& before)
+{
+    INTEGER i, j;
+    typref *tr;
+    resref *rr;
+    std::vector<std::pair<LONGINT, resref *>> places;
+    resmaphand saved = nullptr;
+    bool lookedup = false;
+
+    WALKTANDR(map, i, tr, j, rr)
+    LONGINT off = B3TOLONG(rr->doff);
+    if(off != NOWHERE && off >= before.datlen)
+    {
+        if(!lookedup)
+            saved = savedmap((*map)->resfn, before);
+        lookedup = true;
+        if(saved)
+            off = savedoffset(saved, tr->rtyp, rr->rid);
+    }
+    places.emplace_back(off, rr);
+    EWALKTANDR(tr, rr)
+
+    if(saved)
+        DisposeHandle((Handle)saved);
+    std::stable_sort(places.begin(), places.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<resref *> all;
+    for(const auto& place : places)
+        all.push_back(place.second);
+    return all;
 }
 
 /* saveresfile writes the resources and the map of a file anew, without a gap.
@@ -421,8 +486,10 @@ static OSErr saveresfile(resmaphand map)
         return (resref *)((char *)*copy + ((char *)rr - (char *)*map));
     };
 
+    const std::vector<resref *> all = indiskorder(map, before);
+
     LONGINT datlen = 0;
-    err = eachresource(map, [&](resref *rr) -> OSErr {
+    err = eachresource(all, [&](resref *rr) -> OSErr {
         LONGINT n;
         if(OSErr err = datalength(map, rr, eof, &n))
             return err;
@@ -452,7 +519,7 @@ static OSErr saveresfile(resmaphand map)
         if(place != first)
             err = SetEOF(fn, place + size);
         if(err == noErr)
-            err = eachresource(map, [&](resref *rr) -> OSErr {
+            err = eachresource(all, [&](resref *rr) -> OSErr {
                 LONGINT n;
                 if(OSErr err = datalength(map, rr, eof, &n))
                     return err;
@@ -481,7 +548,7 @@ static OSErr saveresfile(resmaphand map)
 
     if(err == noErr)
     {
-        eachresource(map, [&](resref *rr) -> OSErr {
+        eachresource(all, [&](resref *rr) -> OSErr {
             for(int k = 0; k < 3; k++)
                 rr->doff[k] = incopy(rr)->doff[k];
             rr->ratr &= ~resChanged;
@@ -550,7 +617,7 @@ void Executor::C_WriteResource(Handle res)
     if(ROMlib_setreserr(GetEOF(fn, &eof_s)) != noErr)
         return;
     const LONGINT eof = eof_s, off = eof - (*map)->rh.rdatoff;
-    if(off >= NOWHERE)
+    if(off < 0 || off >= NOWHERE)
     {
         ROMlib_setreserr(saveresfile(map));
         return;

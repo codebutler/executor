@@ -376,6 +376,69 @@ TEST_F(HostFolder, aTypeThatDoesNotFitChangesNothing)
 }
 #endif
 
+TEST_F(HostFolder, aSavedResourceFileFitsTheMapOfAnother)
+{
+    auto open = [&](SignedByte permission) {
+        INTEGER ref = HOpenResFile(spec->vRefNum, spec->parID, PSTR("res"), permission);
+        EXPECT_EQ(noErr, ResError());
+        return ref;
+    };
+    auto add = [](ResType type, INTEGER id, char c, LONGINT n) {
+        Handle h = NewHandle(n);
+        ASSERT_EQ(noErr, MemError());
+        memset(*h, c, n);
+        AddResource(h, type, id, PSTR(""));
+        ASSERT_EQ(noErr, ResError());
+    };
+    auto check = [](ResType type, INTEGER id, char c, LONGINT n) {
+        Handle h = Get1Resource(type, id);
+        ASSERT_NE(nullptr, h);
+        ASSERT_EQ(n, GetHandleSize(h));
+        EXPECT_EQ(std::string(n, c), std::string((const char *)(char *)*h, n));
+    };
+
+    HCreateResFile(spec->vRefNum, spec->parID, PSTR("res"));
+    ASSERT_EQ(noErr, ResError());
+    INTEGER ref = open(fsRdWrPerm);
+    add("TEST"_4, 1, 'a', 300);
+    add("TEST"_4, 2, 'b', 200);
+    add("LAST"_4, 1, 'c', 100);
+    UpdateResFile(ref);
+    ASSERT_EQ(noErr, ResError());
+
+    // Whoever only reads has a map of its own.
+    INTEGER reader = open(fsRdPerm);
+    EXPECT_NE(ref, reader);
+    // Whoever may write shares the one there is, not the reader's.
+    EXPECT_EQ(ref, open(fsCurPerm));
+    EXPECT_EQ(ref, open(fsRdWrPerm));
+
+    // One is written anew, and one is added that is not the last in the map.
+    UseResFile(ref);
+    Handle one = Get1Resource("TEST"_4, 1);
+    ASSERT_NE(nullptr, one);
+    memset(*one, 'A', 300);
+    ChangedResource(one);
+    WriteResource(one);
+    ASSERT_EQ(noErr, ResError());
+    add("TEST"_4, 3, 'd', 50);
+    UpdateResFile(ref);
+    ASSERT_EQ(noErr, ResError());
+
+    UseResFile(reader);
+    check("LAST"_4, 1, 'c', 100);
+    check("TEST"_4, 2, 'b', 200);
+    check("TEST"_4, 1, 'A', 300);
+    CloseResFile(reader);
+
+    CloseResFile(ref);
+    ref = open(fsCurPerm);
+    check("TEST"_4, 1, 'A', 300);
+    check("TEST"_4, 3, 'd', 50);
+    check("LAST"_4, 1, 'c', 100);
+    CloseResFile(ref);
+}
+
 #ifndef __APPLE__
 TEST_F(HostFolder, aResourceFileStaysReadableOnAFullDisk)
 {
