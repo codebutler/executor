@@ -203,7 +203,7 @@ void Executor::ROMlib_blt_rgn_update_dirty_rect(RgnHandle rh,
         int dst_left = dst_pm->bounds.left;
 
         /* Yore rootless: window-buffer damage goes to the per-window rect */
-        if(!yoreRootlessNoteDirty((uint32_t)(uintptr_t)(char *)dst_pm->baseAddr,
+        if(!yoreRootlessNoteDirty((uintptr_t)(char *)dst_pm->baseAddr,
                                 r->top - dst_top, r->left - dst_left,
                                 r->bottom - dst_top, r->right - dst_left))
             dirty_rect_accrue(r->top - dst_top, r->left - dst_left,
@@ -274,7 +274,7 @@ const uint32_t Executor::ROMlib_pixel_size_mask[6] = {
              * XRGB, not the MainDevice's 1-bit format — describe it as such \
              * instead of copying the screen PixMap. */                       \
             if(yoreRootlessIsWinBuf(                                            \
-                   (uint32_t)(uintptr_t)(char *)the_port->portBits.baseAddr)  \
+                   (uintptr_t)(char *)the_port->portBits.baseAddr)  \
                && PIXMAP_PIXEL_SIZE(GD_PMAP(LM(TheGDevice))) != 32)           \
             {                                                                 \
                 copy_of_screen = **GD_PMAP(LM(TheGDevice));                   \
@@ -332,7 +332,7 @@ blt_pattern_to_bitmap_simple_mode(RgnHandle rh, INTEGER mode,
         /* Private winbufs are always 32bpp XRGB. Under a <32bpp screen the
          * MainDevice format would be 1-bit — force 32bpp so QD writes the
          * right pixel size into the buffer. */
-        if(yoreRootlessIsWinBuf((uint32_t)(uintptr_t)(char *)dst->baseAddr)
+        if(yoreRootlessIsWinBuf((uintptr_t)(char *)dst->baseAddr)
            && bpp != 32)
         {
             pixmap_set_pixel_fields(&dst_pixmap, 32);
@@ -369,7 +369,7 @@ blt_pattern_to_bitmap_simple_mode(RgnHandle rh, INTEGER mode,
     if(screen_dst_p)
     {
         const Rect *r = &RGN_BBOX(rh);
-        if(!yoreRootlessNoteDirty((uint32_t)(uintptr_t)(char *)dst_pixmap.baseAddr,
+        if(!yoreRootlessNoteDirty((uintptr_t)(char *)dst_pixmap.baseAddr,
                                 r->top - dst_top, r->left - dst_left,
                                 r->bottom - dst_top, r->right - dst_left))
             dirty_rect_accrue(r->top - dst_top, r->left - dst_left,
@@ -383,7 +383,7 @@ blt_pixpat_to_pixmap_simple_mode(RgnHandle rh, INTEGER mode,
 {
     bool screen_dst_p;
     int dst_top, dst_left;
-    uint32_t dst_base_for_dirty = 0;
+    uintptr_t dst_base_for_dirty = 0;
 
     {
         HLockGuard guard1(srch), guard2(dsth);
@@ -395,7 +395,7 @@ blt_pixpat_to_pixmap_simple_mode(RgnHandle rh, INTEGER mode,
 
         dst_top = dst->bounds.top;
         dst_left = dst->bounds.left;
-        dst_base_for_dirty = (uint32_t)(uintptr_t)(char *)dst->baseAddr;
+        dst_base_for_dirty = (uintptr_t)(char *)dst->baseAddr;
 
         if(src->patType == pixpat_old_style_pattern)
         {
@@ -641,7 +641,7 @@ blt_fancy_pat_mode_to_pixmap(RgnHandle rh, int mode,
         int dst_top = pixmap->bounds.top;
         int dst_left = pixmap->bounds.left;
 
-        if(!yoreRootlessNoteDirty((uint32_t)(uintptr_t)(char *)pixmap->baseAddr,
+        if(!yoreRootlessNoteDirty((uintptr_t)(char *)pixmap->baseAddr,
                                 r->top - dst_top, r->left - dst_left,
                                 r->bottom - dst_top, r->right - dst_left))
             dirty_rect_accrue(r->top - dst_top, r->left - dst_left,

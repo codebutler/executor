@@ -116,7 +116,7 @@ void Executor::canonicalize_bogo_map(const BitMap *bogo_map, PixMap **canonical_
                 info->cleanup_type = Executor::cleanup_info::cleanup_none;
             }
             else if(yoreRootlessIsWinBuf(
-                        (uint32_t)(uintptr_t)(char *)canonical->baseAddr))
+                        (uintptr_t)(char *)canonical->baseAddr))
             {
                 /* Private rootless winbufs are always 32bpp XRGB (see
                  * wind/yorebridge.h), even when the guest port is a classic

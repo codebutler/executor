@@ -19,6 +19,7 @@
 #include <BinaryDecimal.h>
 #include <SegmentLdr.h>
 #include <TimeMgr.h>
+#include <ScrapMgr.h>
 
 #include <quickdraw/cquick.h>
 #include <wind/yorebridge.h>
@@ -458,6 +459,18 @@ Boolean Executor::C_GetNextEvent(INTEGER em, EventRecord *evt)
     TRACE(1);
     retval = doevent(em, evt, true);
     TRACE(0);
+
+    /* A program without WaitNextEvent asks again at once, all the time, and
+     * would keep a processor busy with that. */
+    static ULONGINT tick;
+    static int nothing;
+    const ULONGINT now = msecs_elapsed() * 3 / 50;
+    if(retval || now != tick)
+        nothing = 0;
+    else if(++nothing > 100)
+        Delay(1, nullptr);
+    tick = now;
+
     return retval;
 }
 
@@ -632,6 +645,13 @@ Executor::sendresumeevent(bool cvtclip)
     LONGINT msg;
 
     shouldBeSuspended = false;
+    if(cvtclip)
+    {
+        /* A program that takes no such event compares the scrap's count with
+         * the last it knows, when a window of its is activated. */
+        LM(ScrapCount) = LM(ScrapCount) + 1;
+        isSuspended = true;
+    }
     if(
         (size_info.size_flags & SZacceptSuspendResumeEvents)
         && !debug_supress_suspend_resume

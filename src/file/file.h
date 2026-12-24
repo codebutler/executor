@@ -177,7 +177,9 @@ extern fcbrec *PRNTOFPERR(INTEGER prn, OSErr *errp);
 #define ATTRIB_ISOPEN (1 << 7)
 
 class Volume;
-void MountLocalVolumes();
+/* All of the computer's files; or, if it is given, one folder of them, which is
+ * then all of the disk: nothing outside is on it. */
+void MountLocalVolumes(const std::string& folder);
 std::optional<FSSpec> nativePathToFSSpec(const fs::path& p);
 std::optional<FSSpec> cmdlinePathToFSSpec(const std::string& p);
 

@@ -1,0 +1,41 @@
+diff --git a/include/syn68k_public.h b/include/syn68k_public.h
+index 9327bca..d00646f 100644
+--- a/include/syn68k_public.h
++++ b/include/syn68k_public.h
+@@ -264,8 +264,21 @@ extern uint64 ROMlib_sizes[OFFSET_TABLE_SIZE];
+ 
+ #define ROMlib_offset (ROMlib_offsets[0])
+ 
++#ifndef TWENTYFOUR_BIT_ADDRESSING
++/* Programs of the 24-bit era keep the Memory Manager's tags (lock 0x80, purge
++ * 0x40, resource 0x20) in the high byte of a master pointer and dereference it
++ * with them in. Emulated memory therefore ends below this address, and the
++ * other blocks begin at it: an address without this bit is one of emulated
++ * memory, whatever else is in its high byte. */
++#define SYN68K_BLOCK_START 0x10000000U
++#endif
++
+ static inline uint16* SYN68K_TO_US(uint32_t addr)
+ {
++#ifdef SYN68K_BLOCK_START
++	if(!(addr & SYN68K_BLOCK_START))
++		addr &= SYN68K_BLOCK_START - 1;
++#endif
+ 	return (uint16 *)((uint64)(addr & ADDRESS_MASK) + ROMlib_offsets[(addr & ADDRESS_MASK) >> (ADDRESS_BITS - OFFSET_TABLE_BITS)]);
+ }
+ 
+diff --git a/runtime/init.c b/runtime/init.c
+index 9437167..94547c7 100644
+--- a/runtime/init.c
++++ b/runtime/init.c
+@@ -140,6 +140,10 @@ uint32_t US_TO_SYN68K_FUN(uint64 addr)
+   for(uint32_t i = 0; i < OFFSET_TABLE_SIZE; i++)
+   {
+     uint64_t offset = ROMlib_offsets[i] + (i << (ADDRESS_BITS-OFFSET_TABLE_BITS));
++#ifdef SYN68K_BLOCK_START
++    if(i && iaddr - offset < SYN68K_BLOCK_START)
++      continue;
++#endif
+     if(iaddr - offset <= ROMlib_sizes[i])
+       return (iaddr - ROMlib_offsets[i]);
+   }

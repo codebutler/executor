@@ -2,9 +2,12 @@
 
 #include <boost/any.hpp>
 #include <boost/filesystem.hpp>
+#include <boost/version.hpp>
 
 #include <optional>
 
+/* Boost has this itself since 1.90. */
+#if BOOST_VERSION < 109000
 namespace boost::program_options
 {
     template<class T, class charT>
@@ -13,6 +16,7 @@ namespace boost::program_options
                     std::optional<T>*,
                     int);
 }
+#endif
 #include <boost/program_options.hpp>
 
 namespace boost::filesystem
@@ -20,6 +24,7 @@ namespace boost::filesystem
     void validate(boost::any& v, const std::vector<std::string>& s, boost::filesystem::path*, int);
 }
 
+#if BOOST_VERSION < 109000
 /** Validates optional arguments. */
 template<class T, class charT>
 void boost::program_options::validate(boost::any& v,
@@ -33,6 +38,7 @@ void boost::program_options::validate(boost::any& v,
     validate(a, s, (T*)0, 0);
     v = boost::any(std::optional<T>(boost::any_cast<T>(a)));
 }
+#endif
 
 namespace program_options_extended
 {

@@ -138,6 +138,11 @@ public:
 
     virtual bool handleMenuBarDrag() { return false; }
 
+    /* The user drags a window that is one of the host's too. True: the host
+     * moves it, which goes on for as long as `windowDragged`. */
+    virtual bool beginWindowDrag() { return false; }
+    virtual bool windowDragged() { return false; }
+
     uint8_t *framebuffer() { return framebuffer_.data.get(); }
     int cursorDepth() { return framebuffer_.cursorBpp; }
     int width() { return framebuffer_.width; }

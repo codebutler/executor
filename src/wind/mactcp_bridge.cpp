@@ -52,12 +52,26 @@
 #include <base/functions.impl.h>
 #include <base/traps.impl.h>
 
+#include <algorithm>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
 
+#ifdef EMSCRIPTEN
 #include <emscripten.h>
 #include <emscripten/threading.h>
+#else
+#include <array>
+#include <cerrno>
+#include <string>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 using namespace Executor;
 
@@ -110,6 +124,7 @@ enum {
   NET_EINVAL = 6,
 };
 
+#ifdef EMSCRIPTEN
 // The shared ring, in the wasm data segment (shared under -pthread). The host
 // maps it read/write at _yore_mactcp_ring(). 16-aligned so the host's Int32Array
 // view is 4-aligned. The __atomic_* builtins carry the ordering.
@@ -119,11 +134,14 @@ inline int32_t* rctrl() { return g_ring; }
 inline unsigned char* rdata() {
   return reinterpret_cast<unsigned char*>(g_ring) + DATA_OFFSET;
 }
+#endif
 } // namespace
 
+#ifdef EMSCRIPTEN
 extern "C" EMSCRIPTEN_KEEPALIVE uintptr_t yore_mactcp_ring(void) {
   return reinterpret_cast<uintptr_t>(g_ring);
 }
+#endif
 
 namespace
 {
@@ -141,6 +159,7 @@ int dbg_on() {
 }
 #define DBG(...) do { if (dbg_on()) { fprintf(stderr, "[mactcp] " __VA_ARGS__); fputc('\n', stderr); fflush(stderr); } } while (0)
 
+#ifdef EMSCRIPTEN
 // ── one request/response round-trip to the browser-main net servicer ─────────
 // Fills the ring header, hands off (release store + notify), blocks this pthread
 // in memory.atomic.wait32 until the servicer flips the turn back (acquire load),
@@ -181,6 +200,163 @@ int net_round(int op, int fd, int arg,
   if (out_res_len) *out_res_len = res_len;
   return c[I_WROTE];
 }
+#else
+// ── the same requests, answered by the system's own sockets ──────────────────
+// `fd` is the stream number the guest holds, never a descriptor: those are in
+// g_sockets, by stream.
+const int NET_STREAMS = 64;
+const int NET_FIRST_STREAM = 600; // MACTCP_FD_BASE
+const int NET_UDP = 1;            // SOCK_CONNECT, in `wrote_in`
+
+std::array<int, NET_STREAMS>& sockets() {
+  static std::array<int, NET_STREAMS> all = [] {
+    std::array<int, NET_STREAMS> none;
+    none.fill(-1);
+    return none;
+  }();
+  return all;
+}
+
+int* socketOf(int stream) {
+  int i = stream - NET_FIRST_STREAM;
+  return i >= 0 && i < NET_STREAMS ? &sockets()[i] : nullptr;
+}
+
+void closeSocket(int stream) {
+  int* fd = socketOf(stream);
+  if (fd && *fd >= 0) {
+    close(*fd);
+    *fd = -1;
+  }
+}
+
+// Waits for `events`; what came of it, 0 at the end of the time.
+int waitFor(int fd, short events, int milliseconds) {
+  pollfd p = { fd, events, 0 };
+  int n;
+  do
+    n = poll(&p, 1, milliseconds);
+  while (n < 0 && errno == EINTR);
+  return n > 0 ? p.revents : 0;
+}
+
+int openSocket(int stream, const std::string& host, int port, bool udp) {
+  int* slot = socketOf(stream);
+  if (!slot) return -NET_EINVAL;
+  closeSocket(stream);
+  sockaddr_in to = {};
+  to.sin_family = AF_INET;
+  to.sin_port = htons((uint16_t)port);
+  if (inet_pton(AF_INET, host.c_str(), &to.sin_addr) != 1) return -NET_EINVAL;
+  int fd = socket(AF_INET, udp ? SOCK_DGRAM : SOCK_STREAM, 0);
+  if (fd < 0) return -NET_ENOSYS;
+  fcntl(fd, F_SETFD, FD_CLOEXEC);
+  int flags = fcntl(fd, F_GETFL);
+  fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+  int error = 0;
+  if (connect(fd, (sockaddr*)&to, sizeof(to)) < 0) {
+    error = errno;
+    if (error == EINPROGRESS || error == EINTR) {
+      socklen_t length = sizeof(error);
+      if (!waitFor(fd, POLLOUT, 30000)
+          || getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) < 0)
+        error = ETIMEDOUT;
+    }
+  }
+  if (error) {
+    close(fd);
+    return -NET_ECONNREFUSED;
+  }
+  fcntl(fd, F_SETFL, flags);
+  *slot = fd;
+  return 0;
+}
+
+// The address this machine is known by, on the way out.
+std::string localAddress() {
+  sockaddr_in to = {}, mine = {};
+  socklen_t length = sizeof(mine);
+  to.sin_family = AF_INET;
+  to.sin_port = htons(9);
+  inet_pton(AF_INET, "192.0.2.1", &to.sin_addr);
+  mine.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  int fd = socket(AF_INET, SOCK_DGRAM, 0); // connecting one sends nothing
+  if (fd >= 0) {
+    if (connect(fd, (sockaddr*)&to, sizeof(to)) == 0)
+      getsockname(fd, (sockaddr*)&mine, &length);
+    close(fd);
+  }
+  char text[INET_ADDRSTRLEN] = {};
+  inet_ntop(AF_INET, &mine.sin_addr, text, sizeof(text));
+  return text;
+}
+
+std::string resolve(const std::string& name) {
+  addrinfo hints = {}, *found = nullptr;
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  if (getaddrinfo(name.c_str(), nullptr, &hints, &found) != 0 || !found) return "";
+  char text[INET_ADDRSTRLEN] = {};
+  inet_ntop(AF_INET, &((sockaddr_in*)found->ai_addr)->sin_addr, text, sizeof(text));
+  freeaddrinfo(found);
+  return text;
+}
+
+int net_round(int op, int fd, int arg,
+              const void* data_in, int data_in_len,
+              int wrote_in,
+              void* out, int out_cap, int* out_res_len) {
+  if (out_res_len) *out_res_len = 0;
+  auto answer = [&](const std::string& text) {
+    int n = std::min((int)text.size(), out_cap);
+    memcpy(out, text.data(), n);
+    if (out_res_len) *out_res_len = n;
+    return n ? 0 : -NET_EINVAL;
+  };
+  int* slot = socketOf(fd);
+  int sock = slot ? *slot : -1;
+  switch (op) {
+    case OP_RESOLVE:
+      return answer(resolve(std::string((const char*)data_in, data_in_len)));
+    case OP_LOCAL_ADDR:
+      return answer(localAddress());
+    case OP_SOCK_CONNECT:
+      return openSocket(fd, std::string((const char*)data_in, data_in_len), arg,
+                        wrote_in == NET_UDP);
+    case OP_SOCK_CLOSE:
+      closeSocket(fd);
+      return 0;
+    case OP_SOCK_SEND: {
+      if (sock < 0) return -NET_ENOTCONN;
+      ssize_t n;
+      do
+        n = send(sock, data_in, data_in_len, MSG_NOSIGNAL);
+      while (n < 0 && errno == EINTR);
+      return n < 0 ? -NET_ECONNRESET : (int)n;
+    }
+    case OP_SOCK_RECV: {
+      if (sock < 0) return -NET_ENOTCONN;
+      ssize_t n;
+      do
+        n = recv(sock, out, std::min(arg, out_cap), 0);
+      while (n < 0 && errno == EINTR);
+      if (n < 0) return -NET_ECONNRESET;
+      if (out_res_len) *out_res_len = (int)n;
+      return (int)n;
+    }
+    case OP_SOCK_POLL: {
+      if (sock < 0) return POLL_CLOSED;
+      int events = waitFor(sock, POLLIN, 0);
+      if (!events) return 0;
+      char next;
+      ssize_t n = recv(sock, &next, 1, MSG_PEEK | MSG_DONTWAIT);
+      if (n > 0) return POLL_READABLE;
+      return n == 0 || (errno != EAGAIN && errno != EINTR) ? POLL_CLOSED : 0;
+    }
+  }
+  return -NET_EINVAL;
+}
+#endif
 } // namespace
 
 // ── MacTCP / DNR ABI constants (Apple MacTCP.h / AddressXlation.h) ───────────
@@ -694,7 +870,7 @@ int16_t doUdpWrite(void* pb, int fd) {
   // veneer a UDP send opens a fresh datagram stream to the destination).
   char dotted[16];
   ipToDotted(host, dotted);
-  if (net_round(OP_SOCK_CONNECT, fd, port, dotted, (int)strlen(dotted), 0, nullptr, 0, nullptr) != 0)
+  if (net_round(OP_SOCK_CONNECT, fd, port, dotted, (int)strlen(dotted), /*udp*/ 1, nullptr, 0, nullptr) != 0)
     return meOpenFailed;
   static unsigned char buf[YORE_MACTCP_DATA_BYTES];
   int total = 0;

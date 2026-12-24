@@ -879,7 +879,9 @@ static void MountLocalVolume(fs::path root)
     vp->vcb.vcbVRefNum = ROMlib_nextvrn;
 
     std::string rootName = root.root_name().string();
-    if(rootName.empty())
+    if(root.has_relative_path())
+        rootName = root.filename().string().substr(0, sizeof(vp->vcb.vcbVN) - 1);
+    else if(rootName.empty())
         rootName = "vol";
     else if(rootName.back() == ':')
         rootName.pop_back();
@@ -911,8 +913,20 @@ static void MountLocalVolume(fs::path root)
     vp->volume = new LocalVolume(vp->vcb, root);
 }
 
-void Executor::MountLocalVolumes()
+void Executor::MountLocalVolumes(const std::string& folder)
 {
+    if(!folder.empty())
+    {
+        boost::system::error_code ec;
+        fs::path path = fs::canonical(folder, ec);
+        if(ec)
+        {
+            fprintf(stderr, "Couldn't find '%s'\n", folder.c_str());
+            exit(1);
+        }
+        MountLocalVolume(path);
+        return;
+    }
 #ifdef _WIN32
     uint32_t drives = ::GetLogicalDrives();
     for(int i = 0; i < 26; i++)
