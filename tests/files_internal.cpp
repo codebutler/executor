@@ -221,6 +221,15 @@ TEST_F(HostFolder, aFolderThatStaysKeepsWhatIsInIt)
     EXPECT_EQ(fBsyErr, remove(PSTR("sub")));
     EXPECT_TRUE(fs::exists(dir / "sub" / ".rsrc"));
 
+#ifndef _WIN32
+    // Of a link to it only the link goes.
+    fs::create_symlink(dir / "sub", dir / "link");
+    ASSERT_EQ(noErr, create(PSTR("again")));
+    EXPECT_EQ(noErr, remove(PSTR("link")));
+    EXPECT_FALSE(fs::exists(fs::symlink_status(dir / "link")));
+    EXPECT_EQ("mine too", read("sub/other"));
+#endif
+
     fs::remove(dir / "sub" / "other");
     EXPECT_EQ(noErr, remove(PSTR("sub")));
     EXPECT_FALSE(fs::exists(dir / "sub"));

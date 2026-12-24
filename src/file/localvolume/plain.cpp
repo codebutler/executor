@@ -59,6 +59,8 @@ void PlainDataFork::flush()
 {
 #if defined(_WIN32)
     int result = _commit(fd);
+    if(result != 0 && errno == EBADF)
+        return;     // open to read only, so there is nothing to flush
 #else
     int result = fsync(fd);
 #endif

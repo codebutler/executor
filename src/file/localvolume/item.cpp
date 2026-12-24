@@ -229,9 +229,14 @@ void DirectoryItem::deleteItem()
     boost::system::error_code ec;
     std::vector<fs::path> ours;
 
+    // Of a link only the link goes, whatever is in the folder it leads to.
+    const bool isLink = fs::is_symlink(fs::symlink_status(path()));
+
     // Nothing in there goes before it is certain that the folder can go.
     // TODO: individual ItemFactories should provide this info
-    fs::directory_iterator it(path(), ec), end;
+    fs::directory_iterator it, end;
+    if(!isLink)
+        it = fs::directory_iterator(path(), ec);
     for(; !ec && it != end; it.increment(ec))
     {
         const fs::path p = it->path();
