@@ -16,8 +16,8 @@ struct RootlessFar : public testing::Test
         if(!yoreRootlessEnabled())
             GTEST_SKIP();
         Rect content = { 50, 50, 450, 690 };
-        window = NewCWindow(nullptr, &content, PSTR("Far"), true, 0,
-                            (WindowPtr)-1, true, 0);
+        window = NewCWindow(nullptr, &content, PSTR("Far"), true, plainDBox,
+                            (WindowPtr)-1, false, 0);
         SetPort(window);
     }
 
@@ -63,8 +63,8 @@ TEST_F(RootlessFar, IsDrawnAnewWhenItIsBack)
 TEST_F(RootlessFar, MayBeMadeThere)
 {
     Rect content = { 30000, 50, 30400, 690 };
-    WindowPtr far = NewCWindow(nullptr, &content, PSTR("Farther"), true, 0,
-                               (WindowPtr)-1, true, 0);
+    WindowPtr far = NewCWindow(nullptr, &content, PSTR("Farther"), true, plainDBox,
+                               (WindowPtr)-1, false, 0);
     SetPort(far);
     PaintRect(&far->portRect);
     SizeWindow(far, 5000, 300, true);

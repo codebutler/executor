@@ -14,7 +14,9 @@ using namespace Executor;
 
 VideoMemory& VideoMemory::instance()
 {
-    static VideoMemory memory;
+    /* Never destroyed: a screen that is a static object itself gives its pixels
+     * back while the program ends. */
+    static VideoMemory& memory = *new VideoMemory;
     return memory;
 }
 
