@@ -2,9 +2,116 @@
 #include "itemcache.h"
 
 #include <OSUtil.h>
+#include <cerrno>
+#include <cstdio>
 #include <iostream>
+#include <string>
+
+#ifdef __linux__
+#include <fcntl.h>
+#endif
 
 using namespace Executor;
+
+void Executor::throwHostError(int hostError)
+{
+    switch(hostError)
+    {
+        case ENOSPC:
+        case EFBIG:
+#ifdef EDQUOT
+        case EDQUOT:
+#endif
+            throw OSErrorException(dskFulErr);
+        case EEXIST:
+            throw OSErrorException(dupFNErr);
+        case EROFS:
+            throw OSErrorException(wPrErr);
+        case EACCES:
+        case EPERM:
+        case EBADF:
+            throw OSErrorException(wrPermErr);
+        case ENAMETOOLONG:
+            throw OSErrorException(bdNamErr);
+        default:
+            throw OSErrorException(ioErr);
+    }
+}
+
+void Executor::renameWithoutReplacing(const fs::path& from, const fs::path& to)
+{
+#if defined(__linux__) && defined(RENAME_NOREPLACE)
+    if(renameat2(AT_FDCWD, from.string().c_str(), AT_FDCWD, to.string().c_str(), RENAME_NOREPLACE) == 0)
+        return;
+    if(errno == EEXIST)
+        throw OSErrorException(dupFNErr);
+    // Not every file system can do it; and what else is wrong is told below.
+#endif
+    if(fs::exists(fs::symlink_status(to)))
+        throw OSErrorException(dupFNErr);
+    fs::rename(from, to);
+}
+
+void Executor::setAside(const fs::path& part, const fs::path& file)
+{
+    for(int i = 1; i <= 100; i++)
+    {
+        const std::string suffix = i == 1 ? "~" : "~" + std::to_string(i);
+        fs::path other = part, itsFile = file;
+        other += suffix;
+        itsFile += suffix;
+        if(fs::exists(fs::symlink_status(itsFile)))
+            continue;
+        try
+        {
+            renameWithoutReplacing(part, other);
+            return;
+        }
+        catch(const OSErrorException& e)
+        {
+            if(e.code != dupFNErr)
+                throw;
+        }
+    }
+    throw OSErrorException(dupFNErr);
+}
+
+void Executor::moveTogether(const fs::path& from, const fs::path& to, const std::vector<FilePart>& parts)
+{
+    renameWithoutReplacing(from, to);
+
+    std::vector<FilePart> moved = {{ from, to }};
+    try
+    {
+        for(const auto& part : parts)
+        {
+            // Asked only now: there are hosts where the parts go along by themselves.
+            if(!fs::exists(fs::symlink_status(part.from)))
+                continue;
+            fs::create_directory(part.to.parent_path());
+            if(fs::exists(fs::symlink_status(part.to)))
+                setAside(part.to, to);
+            renameWithoutReplacing(part.from, part.to);
+            moved.push_back(part);
+        }
+    }
+    catch(...)
+    {
+        // Without its other parts a file loses its type and its resources.
+        for(auto it = moved.rbegin(); it != moved.rend(); ++it)
+        {
+            try
+            {
+                renameWithoutReplacing(it->to, it->from);
+            }
+            catch(const std::exception& e)
+            {
+                std::cerr << it->from << " is now " << it->to << ": " << e.what() << std::endl;
+            }
+        }
+        throw;
+    }
+}
 
 Item::Item(ItemCache& itemcache, CNID parID, CNID cnid, fs::path p, mac_string_view name)
     : itemcache_(itemcache), parID_(parID), cnid_(cnid), path_(std::move(p)), name_(name)
@@ -23,7 +130,7 @@ void Item::deleteItem()
 
 void Item::moveItem(const fs::path& newPath, mac_string_view newName)
 {
-    fs::rename(path(), newPath);
+    renameWithoutReplacing(path(), newPath);
     path_ = newPath;
     if(!newName.empty())
         name_ = newName;
@@ -120,10 +227,30 @@ ItemPtr DirectoryItem::resolve(int index, bool includeDirectories)
 void DirectoryItem::deleteItem()
 {
     boost::system::error_code ec;
-    fs::remove(path() / ".rsrc", ec);
-    fs::remove(path() / ".finf", ec);       // TODO: individual ItemFactories should provide this info
+    std::vector<fs::path> ours;
 
-    fs::remove(path(), ec);
+    // Of a link only the link goes, whatever is in the folder it leads to.
+    const bool isLink = fs::is_symlink(fs::symlink_status(path()));
+
+    // Nothing in there goes before it is certain that the folder can go.
+    // TODO: individual ItemFactories should provide this info
+    fs::directory_iterator it, end;
+    if(!isLink)
+        it = fs::directory_iterator(path(), ec);
+    for(; !ec && it != end; it.increment(ec))
+    {
+        const fs::path p = it->path();
+        if((p.filename() != ".rsrc" && p.filename() != ".finf")
+            || fs::symlink_status(p).type() != fs::directory_file || !fs::is_empty(p))
+            throw OSErrorException(fBsyErr);
+        ours.push_back(p);
+    }
+    if(!ec)
+    {
+        for(const auto& p : ours)
+            fs::remove(p, ec);
+        fs::remove(path(), ec);
+    }
 
     if(ec)
     {

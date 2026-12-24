@@ -263,54 +263,15 @@ FileItemPtr LocalVolume::upgradeItem(FileItemPtr item, ItemFactory *betterFactor
 {
     CNID cnid = item->cnid();
 
-    for(int i = 0; i < NFCB; i++)
-    {
-        if(ROMlib_fcblocks[i].fdfnum == cnid
-           && ROMlib_fcblocks[i].fcvptr == &vcb)
-        {
-            FCBExtension& fcbx = fcbExtensions[i];
-            assert(fcbx.refNum == i * 94 + 2);
-            fcbx.file = {};
-            fcbx.access = {};
-        }
-    }
-
-    fs::path path = item->path();
-    fs::path tempPath = path.parent_path() / fs::unique_path();
+    // When this fails, nothing has changed, neither on the disk nor here.
+    betterFactory->addParts(item->path(), item->getInfo());
 
     itemCache->flushItem(item);
-    item->moveItem(tempPath, mac_string_view());
-    betterFactory->createFile(path);
     auto newItem = std::dynamic_pointer_cast<FileItem>(itemCache->tryResolve(cnid));
+    if(!newItem || std::dynamic_pointer_cast<PlainFileItem>(newItem))
+        throw OSErrorException(ioErr);  // somebody else has taken it away meanwhile
 
     assert(newItem->cnid() == cnid);
-
-    auto copydata = [](const std::unique_ptr<OpenFile>& from, const std::unique_ptr<OpenFile>& to) {
-        size_t sz = from->getEOF();
-        to->setEOF(sz);
-
-        const size_t bufSize = 1024 * 1024;
-        std::unique_ptr<uint8_t[]> buffer(new uint8_t[bufSize]);
-        for(size_t offset = 0; offset < sz; offset += bufSize)
-        {
-            size_t sz1 = std::min(bufSize, sz - offset);
-            from->read(offset, buffer.get(), sz1);
-            to->write(offset, buffer.get(), sz1);
-        }
-    };
-
-    try
-    {
-        copydata(item->open(fsRdPerm), newItem->open(fsRdWrPerm));
-        copydata(item->openRF(fsRdPerm), newItem->openRF(fsRdWrPerm));
-    }
-    catch(const std::exception& e)
-    {
-        std::cout << e.what() << std::endl;
-    }
-    newItem->setInfo(item->getInfo());
-    item->deleteItem();
-
 
     newItem->resWriteAccessRefNum = item->resWriteAccessRefNum;
     newItem->dataWriteAccessRefNum = item->dataWriteAccessRefNum;
@@ -324,12 +285,9 @@ FileItemPtr LocalVolume::upgradeItem(FileItemPtr item, ItemFactory *betterFactor
             assert(fcbx.refNum == i * 94 + 2);
             fcbx.file = newItem;
 
-            int8_t perm = (fcbx.fcb->fcbMdRByt & WRITEBIT) ? fsRdWrPerm : fsRdPerm;
-
+            // The data is in the same file as before, which stays open.
             if(fcbx.fcb->fcbMdRByt & RESOURCEBIT)
-                fcbx.access = newItem->openRF(perm);
-            else
-                fcbx.access = newItem->open(perm);
+                fcbx.access = newItem->openRF((fcbx.fcb->fcbMdRByt & WRITEBIT) ? fsRdWrPerm : fsRdPerm);
         }
     }
 
@@ -544,10 +502,21 @@ LocalVolume::NonexistentFile LocalVolume::resolveForCreate(mac_string_view name,
     return NonexistentFile { parent, name };
 }
 
+/** A file is about to be made at `newPath`, or to get that name. */
+void LocalVolume::clearName(const fs::path& newPath)
+{
+    // It may have come after we looked, and then its parts are its own.
+    if(fs::exists(fs::symlink_status(newPath)))
+        throw OSErrorException(dupFNErr);
+    for(auto& itemFactory : itemFactories)
+        itemFactory->clearName(newPath);
+}
+
 void LocalVolume::createCommon(NonexistentFile file)
 {
-    fs::path parentPath = file.parent->path();
-    defaultItemFactory->createFile(parentPath / toUnicodeFilename(file.name));
+    fs::path newPath = file.parent->path() / toUnicodeFilename(file.name);
+    clearName(newPath);
+    defaultItemFactory->createFile(newPath);
     itemCache->flushDirectoryCache(file.parent);
 }
 void LocalVolume::PBCreate(ParmBlkPtr pb)
@@ -563,7 +532,8 @@ void LocalVolume::PBDirCreate(HParmBlkPtr pb)
 {
     auto [parent, name] = resolveForCreate(pb->ioParam.ioNamePtr, pb->fileParam.ioVRefNum, pb->fileParam.ioDirID);
     fs::path fn = toUnicodeFilename(name);
-    fs::create_directory(parent->path() / fn);
+    if(!fs::create_directory(parent->path() / fn))
+        throw OSErrorException(dupFNErr);
 
     itemCache->flushDirectoryCache(parent);
 
@@ -598,7 +568,9 @@ void LocalVolume::renameCommon(ItemPtr item, mac_string_view newName)
     itemCache->cacheDirectory(parent);
     if(parent->tryResolve(newName))
         throw OSErrorException(dupFNErr);
-    
+    if(std::dynamic_pointer_cast<FileItem>(item))
+        clearName(parent->path() / toUnicodeFilename(newName));
+
     itemCache->renameItem(item, newName);
 }
 
@@ -676,7 +648,9 @@ void LocalVolume::PBClose(ParmBlkPtr pb)
     if(fcbx.file->dataWriteAccessRefNum == refNum)
         fcbx.file->dataWriteAccessRefNum = -1;
 
+    auto access = std::move(fcbx.access);
     fcbx = FCBExtension();
+    access->close();    // The file is closed for the program, whatever this says.
 }
 
 void LocalVolume::PBGetFPos(ParmBlkPtr pb)
@@ -766,12 +740,15 @@ void LocalVolume::PBCatMove(CMovePBPtr pb)
     itemCache->cacheDirectory(newParent);
     if(newParent->tryResolve(mac_string_view(name.data(), name.size())))
         throw OSErrorException(dupFNErr);
+    if(std::dynamic_pointer_cast<FileItem>(item))
+        clearName(newParent->path() / item->path().filename());
 
     itemCache->moveItem(item, newParent);
 }
 
 void LocalVolume::PBFlushFile(ParmBlkPtr pb)
 {
+    getFCBX(pb->ioParam.ioRefNum).access->flush();
 }
 void LocalVolume::PBFlushVol(ParmBlkPtr pb)
 {

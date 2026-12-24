@@ -2,6 +2,7 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <cerrno>
 #include <iostream>
 #include <rsys/macros.h>
 #include <rsys/unixio.h>
@@ -30,15 +31,42 @@ PlainDataFork::PlainDataFork(fs::path path, int8_t permission)
 
 PlainDataFork::PlainDataFork(fs::path path, create_t)
 {
-    fd = open(path.string().c_str(), O_RDWR | O_CREAT | O_BINARY, 0644);
+    // Never one that is there: it may be newer than what we know of its folder.
+    fd = open(path.string().c_str(), O_RDWR | O_CREAT | O_EXCL | O_BINARY, 0644);
+    if(fd < 0)
+        throwHostError(errno);
     //std::cout << "CREATING FILE: " << fd << " = " << path << std::endl;
 }
 
 PlainDataFork::~PlainDataFork()
 {
     if(fd > 0)
-        close(fd);
+        ::close(fd);
     //std::cout << "CLOSING FILE: " << fd << std::endl;
+}
+
+void PlainDataFork::close()
+{
+    if(fd <= 0)
+        return;
+    int result = ::close(fd);
+    fd = -1;
+    if(result != 0 && errno != EINTR)
+        throwHostError(errno);
+}
+
+void PlainDataFork::flush()
+{
+#if defined(_WIN32)
+    int result = _commit(fd);
+    if(result != 0 && errno == EBADF)
+        return;     // open to read only, so there is nothing to flush
+#else
+    int result = fsync(fd);
+#endif
+    // Some file systems have no such thing, and say so.
+    if(result != 0 && errno != EINVAL && errno != ENOTSUP && errno != ENOSYS)
+        throwHostError(errno);
 }
 
 size_t PlainDataFork::getEOF()
@@ -50,29 +78,37 @@ size_t PlainDataFork::getEOF()
 void PlainDataFork::setEOF(size_t sz)
 {
 #if defined(_WIN32)
-    chsize(fd, sz);
+    int result = chsize(fd, sz);
 #else
-    ftruncate(fd, sz);
+    int result = ftruncate(fd, sz);
 #endif
+    if(result != 0)
+        throwHostError(errno == EINVAL ? EBADF : errno);    // EINVAL: open to read only
 }
 
 size_t PlainDataFork::read(size_t offset, void *p, size_t n)
 {
     lseek(fd, offset, SEEK_SET);
     auto done = ::read(fd, p, n);
-    
+    if(done < 0)
+        throw OSErrorException(ioErr);
+
     return done;
 }
 size_t PlainDataFork::write(size_t offset, void *p, size_t n)
 {
     lseek(fd, offset, SEEK_SET);
-    auto done = ::write(fd, p, n);
-    
-    if(done != n)
+    // A full disk writes a part, and says so only when asked for the rest.
+    for(size_t all = 0; all < n; )
     {
-        std::cout << "short write: " << done << " of " << n << " ; errno = " << errno << std::endl;
+        auto done = ::write(fd, (const char*)p + all, n - all);
+        if(done < 0 && errno == EINTR)
+            continue;
+        if(done <= 0)
+            throwHostError(done < 0 ? errno : ENOSPC);
+        all += done;
     }
-    return done;
+    return n;
 }
 #else
 PlainDataFork::PlainDataFork(fs::path path, int8_t permission)

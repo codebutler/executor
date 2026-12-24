@@ -27,6 +27,16 @@ ItemPtr BasiliskItemFactory::createItemForDirEntry(ItemCache& itemcache, CNID pa
     return nullptr;
 }
 
+void BasiliskItemFactory::clearName(const fs::path& newPath)
+{
+    for(const char *folder : { ".rsrc", ".finf" })
+    {
+        fs::path part = newPath.parent_path() / folder / newPath.filename();
+        if(fs::exists(fs::symlink_status(part)))
+            setAside(part, newPath);
+    }
+}
+
 void BasiliskItemFactory::createFile(const fs::path& newPath)
 {
     fs::path parentPath = newPath.parent_path();
@@ -42,6 +52,49 @@ void BasiliskItemFactory::createFile(const fs::path& newPath)
     fs::ofstream(parentPath / ".finf" / fn, std::ios::binary).write((char*)&info, sizeof(info));
 }
 
+namespace
+{
+/** One of the parts beside the file. It is made when something is written to it. */
+class BasiliskPart : public OpenFile
+{
+    fs::path path;
+    int8_t permission;
+    std::unique_ptr<PlainDataFork> file;
+
+    PlainDataFork& toWrite()
+    {
+        if(!file)
+        {
+            if(permission == fsRdPerm || permission == fsRdDenyPerm)
+                throw OSErrorException(wrPermErr);
+            fs::create_directory(path.parent_path());
+            file = std::make_unique<PlainDataFork>(path, PlainDataFork::create);
+        }
+        return *file;
+    }
+public:
+    BasiliskPart(fs::path aPath, int8_t permission)
+        : path(std::move(aPath)), permission(permission)
+    {
+        if(fs::exists(path))
+            file = std::make_unique<PlainDataFork>(path, permission);
+    }
+
+    virtual size_t getEOF() override { return file ? file->getEOF() : 0; }
+    virtual void setEOF(size_t sz) override
+    {
+        if(file || sz)
+            toWrite().setEOF(sz);
+    }
+    virtual size_t read(size_t offset, void *p, size_t n) override
+        { return file ? file->read(offset, p, n) : 0; }
+    virtual size_t write(size_t offset, void *p, size_t n) override
+        { return toWrite().write(offset, p, n); }
+    virtual void flush() override { if(file) file->flush(); }
+    virtual void close() override { if(file) file->close(); }
+};
+}
+
 std::unique_ptr<OpenFile> BasiliskFileItem::open(int8_t permission)
 {
     return std::make_unique<PlainDataFork>(path_, permission);
@@ -49,7 +102,7 @@ std::unique_ptr<OpenFile> BasiliskFileItem::open(int8_t permission)
 std::unique_ptr<OpenFile> BasiliskFileItem::openRF(int8_t permission)
 {
     fs::path rsrc = path().parent_path() / ".rsrc" / path().filename();
-    return std::make_unique<PlainDataFork>(rsrc, permission);
+    return std::make_unique<BasiliskPart>(rsrc, permission);
 }
 
 ItemInfo BasiliskFileItem::getInfo()
@@ -67,7 +120,9 @@ void BasiliskFileItem::setInfo(ItemInfo info)
     fs::path finf = path().parent_path() / ".finf" / path().filename();
 
     FileItem::setInfo(info);
-    fs::ofstream(finf, std::ios::binary).write((char*)&info, sizeof(info.file));
+    BasiliskPart part(finf, fsRdWrPerm);
+    part.write(0, &info, sizeof(info.file));
+    part.close();
 }
 
 void BasiliskFileItem::deleteItem()
@@ -87,13 +142,9 @@ void BasiliskFileItem::moveItem(const fs::path& newPath, mac_string_view newName
     fs::path rsrcNew = newPath.parent_path() / ".rsrc" / newPath.filename();
     fs::path finfNew = newPath.parent_path() / ".finf" / newPath.filename();
 
-    fs::rename(path(), newPath);
+    moveTogether(path(), newPath, {{ rsrcOld, rsrcNew }, { finfOld, finfNew }});
 
-    boost::system::error_code ec;
-    fs::rename(rsrcOld, rsrcNew, ec);
-    fs::rename(finfOld, finfNew, ec);
-
-    path_ = std::move(newPath);
+    path_ = newPath;
     if(!newName.empty())
         name_ = newName;
 }

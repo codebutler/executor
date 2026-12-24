@@ -6,6 +6,7 @@
 
 #include <memory>
 #include <map>
+#include <vector>
 
 namespace Executor
 {
@@ -14,6 +15,23 @@ class LocalVolume;
 class OpenFile;
 
 using CNID = int32_t;
+
+/** Throws what a failed call of the host's is on a Mac. */
+[[noreturn]] void throwHostError(int hostError);
+
+/** Renames a file or a folder of the host's. What is called `to` already stays,
+    also when no directory listing of ours has it yet: that is dupFNErr. */
+void renameWithoutReplacing(const fs::path& from, const fs::path& to);
+
+/** Renames what is left there of a file that is gone, to a name that is free.
+    `file` is the one whose part it was: by its new name it may not become the
+    part of another file, such as the copy that an editor calls "file~". */
+void setAside(const fs::path& part, const fs::path& file);
+
+/** Moves a file and the other files that belong to it, or none of them.
+    Never over the file `to`; an old part that is in the way is set aside. */
+struct FilePart { fs::path from, to; };
+void moveTogether(const fs::path& from, const fs::path& to, const std::vector<FilePart>& parts);
 
 class Item;
 class DirectoryItem;
@@ -78,8 +96,19 @@ public:
     virtual bool isHidden(const fs::directory_entry& e) { return false; }
     virtual ItemPtr createItemForDirEntry(ItemCache& itemcache, CNID parID, CNID cnid,
         const fs::directory_entry& e, mac_string_view macname) = 0;
+
+    /** Before a file is made at `newPath`, or gets that name: other parts that are
+        left there of a file that is gone are not the new file's, and are set aside.
+        Throws when a file of the user's is only called like such a part. */
+    virtual void clearName(const fs::path& newPath) {}
     virtual void createFile(const fs::path& newPath)
         { throw std::logic_error("createFile unimplemented"); }
+
+    /** Gives a file that has only data the place for a type and for resources.
+        The file itself is neither moved nor copied, so nothing that goes wrong
+        here can harm it: then it is what it was. */
+    virtual void addParts(const fs::path& path, const ItemInfo& info)
+        { throw std::logic_error("addParts unimplemented"); }
 };
 
 

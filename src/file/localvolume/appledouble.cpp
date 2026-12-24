@@ -2,6 +2,7 @@
 #include "plain.h"
 
 #include <algorithm>
+#include <cstring>
 
 using namespace Executor;
 
@@ -27,6 +28,34 @@ bool AppleDoubleItemFactory::isHidden(const fs::directory_entry& e)
     return false;
 }
 
+/** Whether the file has the header of an AppleDouble file. */
+static bool isAppleDouble(const fs::path& p)
+{
+    GUEST<uint32_t> magic = 0;
+    fs::ifstream(p, std::ios::binary).read((char*)&magic, sizeof(magic));
+    return magic == 0x00051607;
+}
+
+/** Whether the file is an other part, or what a full disk has left of one. */
+static bool isLeftOver(const fs::path& p)
+{
+    return fs::is_regular_file(p) && (fs::file_size(p) == 0 || isAppleDouble(p));
+}
+
+void AppleDoubleItemFactory::clearName(const fs::path& newPath)
+{
+    for(auto scheme : { AppleDoubleScheme::percent, AppleDoubleScheme::dotunderscore })
+    {
+        fs::path adpath = makeADPath(scheme, newPath);
+        if(!fs::exists(fs::symlink_status(adpath)))
+            continue;
+        if(isLeftOver(adpath))
+            setAside(adpath, newPath);
+        else if(scheme == AppleDoubleScheme::percent)
+            throw OSErrorException(dupFNErr);   // this one could never get a type
+    }
+}
+
 ItemPtr AppleDoubleItemFactory::createItemForDirEntry(ItemCache& itemcache, CNID parID, CNID cnid,
     const fs::directory_entry& e, mac_string_view macname)
 {
@@ -34,7 +63,8 @@ ItemPtr AppleDoubleItemFactory::createItemForDirEntry(ItemCache& itemcache, CNID
     {
         for(auto scheme : { AppleDoubleScheme::percent, AppleDoubleScheme::dotunderscore })
         {
-            if(fs::is_regular_file(makeADPath(scheme, e.path())))
+            fs::path adpath = makeADPath(scheme, e.path());
+            if(fs::is_regular_file(adpath) && isAppleDouble(adpath))
                 return std::make_shared<AppleDoubleFileItem>(scheme, itemcache, parID, cnid, e.path(), macname);
         }
     }
@@ -46,8 +76,62 @@ void AppleDoubleItemFactory::createFile(const fs::path& path)
     fs::path adpath = makeADPath(AppleDoubleScheme::percent, path);
 
     PlainDataFork data(path, PlainDataFork::create);
-    AppleSingleDoubleFile rsrc(std::make_unique<PlainDataFork>(adpath, PlainDataFork::create),
-                                AppleSingleDoubleFile::create_double);
+    try
+    {
+        AppleSingleDoubleFile rsrc(std::make_unique<PlainDataFork>(adpath, PlainDataFork::create),
+                                    AppleSingleDoubleFile::create_double);
+    }
+    catch(...)
+    {
+        boost::system::error_code ec;
+        fs::remove(path, ec);   // it is ours, and empty
+        throw;
+    }
+}
+
+void AppleDoubleItemFactory::addParts(const fs::path& path, const ItemInfo& info)
+{
+    // Written under a name of its own, which isHidden knows, and only called what
+    // it is to be called when it is whole and on the disk.
+    fs::path tempPath = path.parent_path() / ("%" + fs::unique_path().string());
+    auto temp = std::make_unique<PlainDataFork>(tempPath, PlainDataFork::create);
+    try
+    {
+        ItemInfo wanted = info, written{};
+        AppleSingleDoubleFile(std::move(temp), AppleSingleDoubleFile::create_double)
+            .write(9, 0, &wanted, sizeof(wanted.file));
+
+        PlainDataFork(tempPath, fsRdWrPerm).flush();
+
+        AppleSingleDoubleFile check(std::make_unique<PlainDataFork>(tempPath, fsRdPerm));
+        if(check.getEOF(9) != sizeof(written.file)
+            || check.read(9, 0, &written, sizeof(written.file)) != sizeof(written.file)
+            || memcmp(&wanted.file, &written.file, sizeof(written.file)) != 0)
+            throw OSErrorException(ioErr);
+
+        fs::path adpath = makeADPath(AppleDoubleScheme::percent, path);
+        if(fs::is_regular_file(adpath) && fs::file_size(adpath) == 0)
+            setAside(adpath, path);
+        // Who may not read the file may not read its resources either.
+        boost::system::error_code ec;
+        fs::permissions(tempPath,
+            (fs::status(path).permissions() & fs::perms(0666)) | fs::owner_read | fs::owner_write, ec);
+        renameWithoutReplacing(tempPath, adpath);
+    }
+    catch(...)
+    {
+        boost::system::error_code ec;
+        fs::remove(tempPath, ec);   // it is ours
+        throw;
+    }
+}
+
+/** Everybody who has the file open shares it: the last one closes it, and hears
+    what the host has to say then. */
+static void letGo(std::shared_ptr<AppleSingleDoubleFile> file)
+{
+    if(file.use_count() == 1)
+        file->close();
 }
 
 AppleDoubleFileItem::AppleDoubleFileItem(AppleDoubleScheme scheme, ItemCache& itemcache, CNID parID, CNID cnid, fs::path p, mac_string_view name)
@@ -55,15 +139,17 @@ AppleDoubleFileItem::AppleDoubleFileItem(AppleDoubleScheme scheme, ItemCache& it
 {
 }
 
-std::shared_ptr<AppleSingleDoubleFile> AppleDoubleFileItem::access(int8_t permission)
+std::shared_ptr<AppleSingleDoubleFile> AppleDoubleFileItem::access()
 {
+    // Everybody who has the file open shares this one, so it is not only for
+    // reading because the first of them only reads.
     std::shared_ptr<AppleSingleDoubleFile> p;
     if((p = openedFile.lock()))
         return p;
     else
     {
         fs::path adpath = makeADPath(scheme, path());
-        p = std::make_shared<AppleSingleDoubleFile>(std::make_unique<PlainDataFork>(adpath, permission));
+        p = std::make_shared<AppleSingleDoubleFile>(std::make_unique<PlainDataFork>(adpath, fsCurPerm));
         openedFile = p;
         return p;
     }
@@ -74,13 +160,13 @@ std::unique_ptr<OpenFile> AppleDoubleFileItem::open(int8_t permission)
 }
 std::unique_ptr<OpenFile> AppleDoubleFileItem::openRF(int8_t permission)
 {
-    return std::make_unique<AppleSingleDoubleFork>(access(permission), 2);
+    return std::make_unique<AppleSingleDoubleFork>(access(), 2, permission);
 }
 
 ItemInfo AppleDoubleFileItem::getInfo()
 {
     ItemInfo info = FileItem::getInfo();
-    access(fsRdPerm)->read(9, 0, &info, sizeof(info.file));
+    access()->read(9, 0, &info, sizeof(info.file));
 
     return info;
 }
@@ -88,7 +174,9 @@ ItemInfo AppleDoubleFileItem::getInfo()
 void AppleDoubleFileItem::setInfo(ItemInfo info)
 {
     FileItem::setInfo(info);
-    access(fsRdWrPerm)->write(9, 0, &info, sizeof(info.file));
+    auto file = access();
+    file->write(9, 0, &info, sizeof(info.file));
+    letGo(std::move(file));
 }
 
 void AppleDoubleFileItem::deleteItem()
@@ -101,13 +189,7 @@ void AppleDoubleFileItem::deleteItem()
 
 void AppleDoubleFileItem::moveItem(const fs::path& newPath, mac_string_view newName)
 {
-    fs::path adpathOld = makeADPath(scheme, path());
-    fs::path adpathNew = makeADPath(scheme, newPath);
-
-    fs::rename(path(), newPath);
-
-    boost::system::error_code ec;
-    fs::rename(adpathOld, adpathNew, ec);
+    moveTogether(path(), newPath, {{ makeADPath(scheme, path()), makeADPath(scheme, newPath) }});
 
     path_ = newPath;
     if(!newName.empty())
@@ -135,31 +217,33 @@ void AppleSingleItemFactory::createFile(const fs::path& path)
 }
 
 
-std::shared_ptr<AppleSingleDoubleFile> AppleSingleFileItem::access(int8_t permission)
+std::shared_ptr<AppleSingleDoubleFile> AppleSingleFileItem::access()
 {
+    // Everybody who has the file open shares this one, so it is not only for
+    // reading because the first of them only reads.
     std::shared_ptr<AppleSingleDoubleFile> p;
     if((p = openedFile.lock()))
         return p;
     else
     {
-        p = std::make_shared<AppleSingleDoubleFile>(std::make_unique<PlainDataFork>(path(), permission));
+        p = std::make_shared<AppleSingleDoubleFile>(std::make_unique<PlainDataFork>(path(), fsCurPerm));
         openedFile = p;
         return p;
     }
 }
 std::unique_ptr<OpenFile> AppleSingleFileItem::open(int8_t permission)
 {
-    return std::make_unique<AppleSingleDoubleFork>(access(permission), 1);
+    return std::make_unique<AppleSingleDoubleFork>(access(), 1, permission);
 }
 std::unique_ptr<OpenFile> AppleSingleFileItem::openRF(int8_t permission)
 {
-    return std::make_unique<AppleSingleDoubleFork>(access(permission), 2);
+    return std::make_unique<AppleSingleDoubleFork>(access(), 2, permission);
 }
 
 ItemInfo AppleSingleFileItem::getInfo()
 {
     ItemInfo info = FileItem::getInfo();
-    access(fsRdPerm)->read(9, 0, &info, sizeof(info));
+    access()->read(9, 0, &info, sizeof(info));
 
     return info;
 }
@@ -167,7 +251,9 @@ ItemInfo AppleSingleFileItem::getInfo()
 void AppleSingleFileItem::setInfo(ItemInfo info)
 {
     FileItem::setInfo(info);
-    access(fsRdWrPerm)->write(9, 0, &info, sizeof(info.file));
+    auto file = access();
+    file->write(9, 0, &info, sizeof(info.file));
+    letGo(std::move(file));
 }
 
 AppleSingleDoubleFile::AppleSingleDoubleFile(std::unique_ptr<OpenFile> aFile)
@@ -176,10 +262,12 @@ AppleSingleDoubleFile::AppleSingleDoubleFile(std::unique_ptr<OpenFile> aFile)
     //GUEST<uint64_t> magicAndVersion;
     //file->read(0, &magicAndVersion, 8);
 
-    GUEST<uint16_t> n;
-    file->read(24, &n, 2);
+    // It may have been cut off by a full disk.
+    GUEST<uint16_t> n = 0;
+    if(file->read(24, &n, 2) != 2)
+        n = 0;
     descriptors.resize(n);
-    file->read(26, descriptors.data(), sizeof(EntryDescriptor) * n);
+    descriptors.resize(file->read(26, descriptors.data(), sizeof(EntryDescriptor) * n) / sizeof(EntryDescriptor));
     std::sort(descriptors.begin(), descriptors.end(), [](auto& a, auto& b) { return a.offset < b.offset; });
 }
 
@@ -220,98 +308,175 @@ AppleSingleDoubleFile::EntryDescriptorIterator AppleSingleDoubleFile::findEntry(
         [entryId](auto& desc) { return desc.entryId == entryId; });
 }
 
+/** Makes the file so long that nothing written before `end` needs room any more.
+    A disk that is full says so here, before anything in the file has changed. */
+void AppleSingleDoubleFile::reserve(size_t end)
+{
+    size_t old = file->getEOF();
+    try
+    {
+        uint8_t zeros[4096] = {};
+        for(size_t at = old; at < end; )
+            at += file->write(at, zeros, std::min(sizeof(zeros), end - at));
+    }
+    catch(...)
+    {
+        try
+        {
+            file->setEOF(old);
+        }
+        catch(...)
+        {
+        }
+        throw;
+    }
+}
+
+/** The entries are where `wanted` says from now on, or, when it throws, where they were. */
+void AppleSingleDoubleFile::writeHeader(const std::vector<EntryDescriptor>& wanted)
+{
+    auto write = [this](const std::vector<EntryDescriptor>& entries) {
+        GUEST<uint16_t> n = entries.size();
+        std::vector<uint8_t> bytes(sizeof(n) + sizeof(EntryDescriptor) * entries.size());
+        memcpy(bytes.data(), &n, sizeof(n));
+        if(!entries.empty())
+            memcpy(bytes.data() + sizeof(n), entries.data(), bytes.size() - sizeof(n));
+        file->write(24, bytes.data(), bytes.size());
+    };
+    try
+    {
+        write(wanted);
+    }
+    catch(...)
+    {
+        try
+        {
+            write(descriptors);
+        }
+        catch(...)
+        {
+        }
+        throw;
+    }
+    descriptors = wanted;
+}
+
+/** Gives an entry another length. Nothing the file still needs is written over: an
+    entry without the room where it is gets copied to where nothing lies, and only
+    when that is on the disk does the header say so. What fails before leaves the
+    file as it was. The old place is free then, for the next one that needs it. */
 AppleSingleDoubleFile::EntryDescriptorIterator AppleSingleDoubleFile::setEOFCommon(uint32_t entryId, size_t sz, bool allowShrink)
 {
-    // figure out which entry we are talking about,
-    // and insert a new one if necessary
     auto p = findEntry(entryId);
+    const bool added = p == descriptors.end();
+    const size_t before = added ? 0 : uint32_t(p->length);
+    if(sz == before || (sz < before && !allowShrink))
+        return p;
+    const size_t index = p - descriptors.begin();
 
-    if(p == descriptors.end())
+    struct Extent { uint64_t begin, end; };
+    struct Move { uint64_t from, to, length; };
+    std::vector<Extent> taken;
+    std::vector<Move> moves;
+    for(const auto& desc : descriptors)
     {
-        if(sz == 0)
-            return p;
-        p = descriptors.insert(p, EntryDescriptor{entryId, 0, 0});
-    }
-    
-    // keep a record of the previous layout
-    auto oldDescriptors = descriptors;
-
-    // update EOF for selected entry
-    if(allowShrink || p->length < sz)
-        p->length = sz;
-
-    // update offsets for entries
-    uint32_t offset = 24 + 2 + sizeof(EntryDescriptor) * descriptors.size();
-    for(auto& desc : descriptors)
-    {
-        if(offset > desc.offset)
-        {
-            desc.offset = offset + 256;
-        }
-        else if(desc.offset - offset > 512)
-        {
-            desc.offset = offset + 256; 
-        }
-        offset = desc.offset + desc.length;
+        const uint64_t begin = uint32_t(desc.offset);
+        if(uint32_t(desc.length))
+            taken.push_back({ begin, begin + uint32_t(desc.length) });
     }
 
-    // shift data around.
-    // 
-    for(auto src = oldDescriptors.begin(), dst = descriptors.begin();
-        dst != descriptors.end(); ++src, ++dst)
-    {
-        uint32_t dstOffset = dst->offset;
-        uint32_t srcOffset = src->offset;        
-        if(dstOffset < srcOffset)
-        {
-            uint32_t n = std::min(dst->length, src->length);
+    auto wanted = descriptors;
+    if(added)
+        wanted.push_back(EntryDescriptor{entryId, 0, 0});
+    const uint64_t headerEnd = 24 + 2 + sizeof(EntryDescriptor) * wanted.size();
+    const uint64_t first = headerEnd + 256;     // the header may get longer
 
-            while(n)
+    auto isFree = [&](uint64_t begin, uint64_t end) {
+        return std::none_of(taken.begin(), taken.end(),
+            [=](const Extent& e) { return begin < e.end && e.begin < end; });
+    };
+    auto findRoom = [&](uint64_t length) {
+        std::vector<uint64_t> places = { first };
+        for(const auto& e : taken)
+            if(e.end > first)
+                places.push_back(e.end);
+        std::sort(places.begin(), places.end());
+        // Behind the last one there is always room.
+        return *std::find_if(places.begin(), places.end(),
+            [&](uint64_t place) { return isFree(place, place + length); });
+    };
+
+    uint64_t end = 0;
+    for(size_t i = 0; i < wanted.size(); i++)
+    {
+        const uint64_t offset = uint32_t(wanted[i].offset), oldLength = uint32_t(wanted[i].length);
+        const uint64_t length = i == index ? sz : oldLength;
+
+        if(length > 0xFFFFFFFF)
+            throw OSErrorException(dskFulErr);
+        wanted[i].length = uint32_t(length);
+        if(length == 0)
+            continue;
+        if(offset >= headerEnd && oldLength
+            && (length <= oldLength || isFree(offset + oldLength, offset + length)))
+        {
+            if(length > oldLength)
             {
-                const uint32_t blockSize = 4096;
-                uint32_t n1 = std::min(blockSize, n);
-                uint8_t buf[blockSize];
-                file->read(srcOffset, buf, n1);
-                file->write(dstOffset, buf, n1);
-                srcOffset += n1;
-                dstOffset += n1;
-                n -= n1;
+                taken.push_back({ offset + oldLength, offset + length });
+                end = std::max(end, offset + length);
             }
+            continue;
         }
+
+        const uint64_t place = findRoom(length);
+        if(place + length > 0xFFFFFFFF)
+            throw OSErrorException(dskFulErr);
+        taken.push_back({ place, place + length });
+        end = std::max(end, place + length);
+        if(oldLength)
+            moves.push_back({ offset, place, std::min(oldLength, length) });
+        wanted[i].offset = uint32_t(place);
     }
 
-    for(auto src = oldDescriptors.rbegin(), dst = descriptors.rbegin();
-        dst != descriptors.rend(); ++src, ++dst)
+    reserve(end);
+
+    for(const auto& move : moves)
     {
-        uint32_t dstOffset = dst->offset;
-        uint32_t srcOffset = src->offset;        
-        if(dstOffset > srcOffset)
+        uint8_t buf[4096];
+        for(uint64_t done = 0; done < move.length; )
         {
-            uint32_t n = std::min(dst->length, src->length);
-            dstOffset += n;
-            srcOffset += n;
-            while(n)
-            {
-                const uint32_t blockSize = 4096;
-                uint32_t n1 = std::min(blockSize, n);
-                uint8_t buf[blockSize];
-                srcOffset -= n1;
-                dstOffset -= n1;
-                file->read(srcOffset, buf, n1);
-                file->write(dstOffset, buf, n1);
-                n -= n1;
-            }
+            size_t n = file->read(move.from + done, buf, std::min<uint64_t>(sizeof(buf), move.length - done));
+            if(n == 0)
+                break;      // the file was cut off before
+            file->write(move.to + done, buf, n);
+            done += n;
         }
     }
-
-    // update headers
+    if(!moves.empty())
     {
-        GUEST<uint16_t> n = descriptors.size();
-        file->write(24, &n, 2);
-        file->write(26, descriptors.data(), sizeof(EntryDescriptor) * n);
+        file->flush();
+        if(added)
+        {
+            // What lay where the header gets longer is needed until this says otherwise.
+            writeHeader({ wanted.begin(), wanted.end() - 1 });
+            file->flush();
+        }
     }
+    writeHeader(wanted);
+    if(!moves.empty())
+        file->flush();      // before something new gets the old places
 
-    return p;
+    return descriptors.begin() + index;
+}
+
+void AppleSingleDoubleFile::flush()
+{
+    file->flush();
+}
+
+void AppleSingleDoubleFile::close()
+{
+    file->close();
 }
 
 void AppleSingleDoubleFile::setEOF(uint32_t entryId, size_t sz)
@@ -342,8 +507,8 @@ size_t AppleSingleDoubleFile::write(uint32_t entryId, size_t offset, void *p, si
 }
 
 
-AppleSingleDoubleFork::AppleSingleDoubleFork(std::shared_ptr<AppleSingleDoubleFile> file, uint32_t entryId)
-    : file(file), entryId(entryId)
+AppleSingleDoubleFork::AppleSingleDoubleFork(std::shared_ptr<AppleSingleDoubleFile> file, uint32_t entryId, int8_t permission)
+    : file(file), entryId(entryId), readOnly(permission == fsRdPerm || permission == fsRdDenyPerm)
 {
 
 }
@@ -352,12 +517,24 @@ AppleSingleDoubleFork::~AppleSingleDoubleFork()
 {
 }
 
+void AppleSingleDoubleFork::flush()
+{
+    file->flush();
+}
+
+void AppleSingleDoubleFork::close()
+{
+    letGo(std::move(file));
+}
+
 size_t AppleSingleDoubleFork::getEOF()
 {
     return file->getEOF(entryId);
 }
 void AppleSingleDoubleFork::setEOF(size_t sz)
 {
+    if(readOnly)
+        throw OSErrorException(wrPermErr);
     file->setEOF(entryId, sz);
 }
 size_t AppleSingleDoubleFork::read(size_t offset, void *p, size_t n)
@@ -366,5 +543,7 @@ size_t AppleSingleDoubleFork::read(size_t offset, void *p, size_t n)
 }
 size_t AppleSingleDoubleFork::write(size_t offset, void *p, size_t n)
 {
+    if(readOnly)
+        throw OSErrorException(wrPermErr);
     return file->write(entryId, offset, p, n);
 }

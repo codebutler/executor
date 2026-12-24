@@ -9,6 +9,8 @@ using namespace Executor;
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/xattr.h>
+#include <cerrno>
+#include <vector>
 
 class MacResourceFork : public OpenFile
 {
@@ -25,6 +27,8 @@ public:
     virtual void setEOF(size_t sz) override;
     virtual size_t read(size_t offset, void *p, size_t n) override;
     virtual size_t write(size_t offset, void *p, size_t n) override;
+    virtual void flush() override;
+    virtual void close() override;
 };
 
 // NOTE:
@@ -57,7 +61,9 @@ MacResourceFork::MacResourceFork(fs::path path, int8_t permission)
 
 MacResourceFork::MacResourceFork(fs::path path, create_t)
 {
-    fd = open(path.string().c_str(), O_RDWR | O_CREAT, 0644);
+    fd = open(path.string().c_str(), O_RDWR | O_CREAT | O_EXCL, 0644);
+    if(fd < 0)
+        throwHostError(errno);
 
         // Note:
         // I'm tempted to initialize type and creator to 0,
@@ -71,7 +77,24 @@ MacResourceFork::MacResourceFork(fs::path path, create_t)
 
 MacResourceFork::~MacResourceFork()
 {
-    close(fd);
+    if(fd >= 0)
+        ::close(fd);
+}
+
+void MacResourceFork::flush()
+{
+    if(fsync(fd) != 0 && errno != EINVAL && errno != ENOTSUP)
+        throwHostError(errno);
+}
+
+void MacResourceFork::close()
+{
+    if(fd < 0)
+        return;
+    int result = ::close(fd);
+    fd = -1;
+    if(result != 0 && errno != EINTR)
+        throwHostError(errno);
 }
 
 size_t MacResourceFork::getEOF()
@@ -99,28 +122,37 @@ void MacResourceFork::setEOF(size_t sz)
 
     if(sz > curSz)
     {
-        fsetxattr(fd, XATTR_RESOURCEFORK_NAME, "", 1, sz - 1, 0);
+        if(fsetxattr(fd, XATTR_RESOURCEFORK_NAME, "", 1, sz - 1, 0) != 0)
+            throwHostError(errno);
     }
     else if(sz < curSz)
     {
-        void *buf = malloc(sz);
-        fgetxattr(fd, XATTR_RESOURCEFORK_NAME, buf, sz, 0, 0);
-        fremovexattr(fd, XATTR_RESOURCEFORK_NAME, 0);
-        fsetxattr(fd, XATTR_RESOURCEFORK_NAME, buf, sz, 0, 0);
-        free(buf);
+        std::vector<char> all(curSz);
+        if(fgetxattr(fd, XATTR_RESOURCEFORK_NAME, all.data(), curSz, 0, 0) != curSz
+            || fremovexattr(fd, XATTR_RESOURCEFORK_NAME, 0) != 0)
+            throwHostError(errno);
+        if(sz && fsetxattr(fd, XATTR_RESOURCEFORK_NAME, all.data(), sz, 0, 0) != 0)
+        {
+            int error = errno;
+            fsetxattr(fd, XATTR_RESOURCEFORK_NAME, all.data(), curSz, 0, 0);
+            throwHostError(error);
+        }
     }
 }
 
 size_t MacResourceFork::read(size_t offset, void *p, size_t n)
 {
-    return fgetxattr(fd, XATTR_RESOURCEFORK_NAME, p, n, offset, 0);
+    ssize_t done = fgetxattr(fd, XATTR_RESOURCEFORK_NAME, p, n, offset, 0);
+    if(done < 0 && errno != ENOATTR)
+        throw OSErrorException(ioErr);
+    return done < 0 ? 0 : done;
 }
 
 size_t MacResourceFork::write(size_t offset, void *p, size_t n)
 {
     int success = fsetxattr(fd, XATTR_RESOURCEFORK_NAME, p, n, offset, 0);
     if(success < 0)
-        throw OSErrorException(ioErr);
+        throwHostError(errno);
     return n;
 }
 
@@ -144,6 +176,13 @@ void MacItemFactory::createFile(const fs::path& path)
     MacResourceFork data(path, MacResourceFork::create);
 }
 
+void MacItemFactory::addParts(const fs::path& path, const ItemInfo& info)
+{
+    // One call, which writes all of it or nothing.
+    if(setxattr(path.string().c_str(), XATTR_FINDERINFO_NAME, &info, 32, 0, XATTR_CREATE) != 0)
+        throwHostError(errno);
+}
+
 std::unique_ptr<OpenFile> MacFileItem::open(int8_t permission)
 {
     return std::make_unique<PlainDataFork>(path(), permission);
@@ -164,8 +203,7 @@ ItemInfo MacFileItem::getInfo()
 void MacFileItem::setInfo(ItemInfo info)
 {
     FileItem::setInfo(info);
-    setxattr(path().string().c_str(), XATTR_FINDERINFO_NAME, &info, 32, 0, 0);
-    
-    // TODO: errors
+    if(setxattr(path().string().c_str(), XATTR_FINDERINFO_NAME, &info, 32, 0, 0) != 0)
+        throwHostError(errno);
 }
 #endif

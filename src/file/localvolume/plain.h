@@ -31,6 +31,10 @@ public:
     PlainDataFork(fs::path path, create_t);
     ~PlainDataFork();
 
+    /** Returns once the data is on the disk, or throws. */
+    virtual void flush() override;
+    virtual void close() override;
+
     virtual size_t getEOF() override;
     virtual void setEOF(size_t sz) override;
     virtual size_t read(size_t offset, void *p, size_t n) override;
