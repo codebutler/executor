@@ -2,9 +2,54 @@
 #include "itemcache.h"
 
 #include <OSUtil.h>
+#include <cerrno>
+#include <cstdio>
 #include <iostream>
 
+#ifdef __linux__
+#include <fcntl.h>
+#endif
+
 using namespace Executor;
+
+void Executor::throwHostError(int hostError)
+{
+    switch(hostError)
+    {
+        case ENOSPC:
+        case EFBIG:
+#ifdef EDQUOT
+        case EDQUOT:
+#endif
+            throw OSErrorException(dskFulErr);
+        case EEXIST:
+            throw OSErrorException(dupFNErr);
+        case EROFS:
+            throw OSErrorException(wPrErr);
+        case EACCES:
+        case EPERM:
+        case EBADF:
+            throw OSErrorException(wrPermErr);
+        case ENAMETOOLONG:
+            throw OSErrorException(bdNamErr);
+        default:
+            throw OSErrorException(ioErr);
+    }
+}
+
+void Executor::renameWithoutReplacing(const fs::path& from, const fs::path& to)
+{
+#if defined(__linux__) && defined(RENAME_NOREPLACE)
+    if(renameat2(AT_FDCWD, from.string().c_str(), AT_FDCWD, to.string().c_str(), RENAME_NOREPLACE) == 0)
+        return;
+    if(errno == EEXIST)
+        throw OSErrorException(dupFNErr);
+    // Not every file system can do it; and what else is wrong is told below.
+#endif
+    if(fs::exists(fs::symlink_status(to)))
+        throw OSErrorException(dupFNErr);
+    fs::rename(from, to);
+}
 
 Item::Item(ItemCache& itemcache, CNID parID, CNID cnid, fs::path p, mac_string_view name)
     : itemcache_(itemcache), parID_(parID), cnid_(cnid), path_(std::move(p)), name_(name)
@@ -23,7 +68,7 @@ void Item::deleteItem()
 
 void Item::moveItem(const fs::path& newPath, mac_string_view newName)
 {
-    fs::rename(path(), newPath);
+    renameWithoutReplacing(path(), newPath);
     path_ = newPath;
     if(!newName.empty())
         name_ = newName;

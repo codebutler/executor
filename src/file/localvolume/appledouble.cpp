@@ -27,6 +27,25 @@ bool AppleDoubleItemFactory::isHidden(const fs::directory_entry& e)
     return false;
 }
 
+/** Whether the file has the header of an AppleDouble file. */
+static bool isAppleDouble(const fs::path& p)
+{
+    GUEST<uint32_t> magic = 0;
+    fs::ifstream(p, std::ios::binary).read((char*)&magic, sizeof(magic));
+    return magic == 0x00051607;
+}
+
+/** Makes way for the other part of a new file. One that is left of a file that is
+    gone goes; one of the user's that is only called like that does not. */
+static void clearADPath(const fs::path& adpath)
+{
+    if(!fs::exists(fs::symlink_status(adpath)))
+        return;
+    if(!fs::is_regular_file(adpath) || !isAppleDouble(adpath))
+        throw OSErrorException(dupFNErr);
+    fs::remove(adpath);
+}
+
 ItemPtr AppleDoubleItemFactory::createItemForDirEntry(ItemCache& itemcache, CNID parID, CNID cnid,
     const fs::directory_entry& e, mac_string_view macname)
 {
@@ -46,8 +65,18 @@ void AppleDoubleItemFactory::createFile(const fs::path& path)
     fs::path adpath = makeADPath(AppleDoubleScheme::percent, path);
 
     PlainDataFork data(path, PlainDataFork::create);
-    AppleSingleDoubleFile rsrc(std::make_unique<PlainDataFork>(adpath, PlainDataFork::create),
-                                AppleSingleDoubleFile::create_double);
+    try
+    {
+        clearADPath(adpath);
+        AppleSingleDoubleFile rsrc(std::make_unique<PlainDataFork>(adpath, PlainDataFork::create),
+                                    AppleSingleDoubleFile::create_double);
+    }
+    catch(...)
+    {
+        boost::system::error_code ec;
+        fs::remove(path, ec);   // it is ours, and empty
+        throw;
+    }
 }
 
 AppleDoubleFileItem::AppleDoubleFileItem(AppleDoubleScheme scheme, ItemCache& itemcache, CNID parID, CNID cnid, fs::path p, mac_string_view name)
@@ -104,10 +133,19 @@ void AppleDoubleFileItem::moveItem(const fs::path& newPath, mac_string_view newN
     fs::path adpathOld = makeADPath(scheme, path());
     fs::path adpathNew = makeADPath(scheme, newPath);
 
-    fs::rename(path(), newPath);
-
-    boost::system::error_code ec;
-    fs::rename(adpathOld, adpathNew, ec);
+    renameWithoutReplacing(path(), newPath);
+    try
+    {
+        clearADPath(adpathNew);
+        renameWithoutReplacing(adpathOld, adpathNew);
+    }
+    catch(...)
+    {
+        // The two belong together: without its other part it loses its resources.
+        boost::system::error_code ec;
+        fs::rename(newPath, path(), ec);
+        throw;
+    }
 
     path_ = newPath;
     if(!newName.empty())
@@ -255,6 +293,8 @@ AppleSingleDoubleFile::EntryDescriptorIterator AppleSingleDoubleFile::setEOFComm
         offset = desc.offset + desc.length;
     }
 
+    try
+    {
     // shift data around.
     // 
     for(auto src = oldDescriptors.begin(), dst = descriptors.begin();
@@ -309,6 +349,13 @@ AppleSingleDoubleFile::EntryDescriptorIterator AppleSingleDoubleFile::setEOFComm
         GUEST<uint16_t> n = descriptors.size();
         file->write(24, &n, 2);
         file->write(26, descriptors.data(), sizeof(EntryDescriptor) * n);
+    }
+    }
+    catch(...)
+    {
+        // The header still says what it said.
+        descriptors = oldDescriptors;
+        throw;
     }
 
     return p;

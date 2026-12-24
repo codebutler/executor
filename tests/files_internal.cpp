@@ -3,6 +3,17 @@
 #include <file/file.h>
 #include <util/macstrings.h>
 
+#include "compat.h"
+
+#include <boost/filesystem/fstream.hpp>
+#include <iterator>
+#include <optional>
+
+#ifndef _WIN32
+#include <csignal>
+#include <sys/resource.h>
+#endif
+
 using namespace Executor;
 
 TEST(FilesInternal, pathToFSSpec)
@@ -43,3 +54,138 @@ TEST(FilesInternal, pathToFSSpec)
     EXPECT_EQ(mac->parID, native->parID);
     EXPECT_EQ(toUnicode(mac->name), toUnicode(native->name));
 }
+
+namespace
+{
+/** A folder of the host's with a file "first" in it, which the Mac has looked at:
+    it knows what is in there, and does not look again for a while. */
+class HostFolder : public testing::Test
+{
+protected:
+    fs::path dir;
+    std::optional<FSSpec> spec;
+
+    void SetUp() override
+    {
+        dir = fs::current_path() / fs::unique_path("temptest-%%%%-%%%%-%%%%-%%%%");
+        fs::create_directory(dir);
+        write("first", "one");
+        look();
+    }
+    void TearDown() override { fs::remove_all(dir); }
+
+    void look()
+    {
+        spec = nativePathToFSSpec(dir / "first");
+        ASSERT_TRUE(spec.has_value());
+        EXPECT_EQ(noErr, info(PSTR("first"), false));
+    }
+
+    void write(const char* name, const std::string& text)
+    {
+        fs::ofstream(dir / name, std::ios::binary) << text;
+    }
+    std::string read(const char* name)
+    {
+        fs::ifstream in(dir / name, std::ios::binary);
+        return { std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>() };
+    }
+    size_t count() { return std::distance(fs::directory_iterator(dir), fs::directory_iterator()); }
+
+    HParamBlockRec block(StringPtr name)
+    {
+        HParamBlockRec pb;
+        memset(&pb, 0, sizeof(pb));
+        pb.ioParam.ioCompletion = nullptr;
+        pb.ioParam.ioVRefNum = spec->vRefNum;
+        pb.ioParam.ioNamePtr = name;
+        pb.fileParam.ioDirID = spec->parID;
+        return pb;
+    }
+    OSErr info(StringPtr name, bool makesAProgram)
+    {
+        auto pb = block(name);
+        if(OSErr err = PBHGetFInfo(&pb, false))
+            return err;
+        if(!makesAProgram)
+            return noErr;
+        pb.fileParam.ioFlFndrInfo.fdType = "APPL"_4;
+        pb.fileParam.ioDirID = spec->parID;
+        return PBHSetFInfo(&pb, false);
+    }
+    OSErr create(StringPtr name)
+    {
+        auto pb = block(name);
+        return PBHCreate(&pb, false);
+    }
+    OSErr rename(StringPtr name, StringPtr to)
+    {
+        auto pb = block(name);
+        pb.ioParam.ioMisc = guest_cast<LONGINT>(to);
+        return PBHRename(&pb, false);
+    }
+};
+}
+
+TEST_F(HostFolder, createKeepsAFileThatCameMeanwhile)
+{
+    write("second", "mine");
+    EXPECT_EQ(dupFNErr, create(PSTR("second")));
+    EXPECT_EQ("mine", read("second"));
+}
+
+TEST_F(HostFolder, renameKeepsAFileThatCameMeanwhile)
+{
+    write("second", "mine");
+    EXPECT_EQ(dupFNErr, rename(PSTR("first"), PSTR("second")));
+    EXPECT_EQ("mine", read("second"));
+    EXPECT_EQ("one", read("first"));
+
+    EXPECT_EQ(noErr, rename(PSTR("first"), PSTR("third")));
+    EXPECT_EQ("one", read("third"));
+}
+
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+TEST_F(HostFolder, aFullDiskIsToldAndLosesNothing)
+{
+    const std::string text(100000, 'x');
+    write("first", text);
+    const size_t before = count();
+
+    // A file that may not grow further fails as on a full disk.
+    rlimit limit;
+    ASSERT_EQ(0, getrlimit(RLIMIT_FSIZE, &limit));
+    rlimit small = limit;
+    small.rlim_cur = 40000;
+    auto handler = std::signal(SIGXFSZ, SIG_IGN);
+    ASSERT_EQ(0, setrlimit(RLIMIT_FSIZE, &small));
+
+    // It gets its other part now, for which it is copied.
+    OSErr changed = info(PSTR("first"), true);
+
+    auto pb = block(PSTR("first"));
+    pb.ioParam.ioPermssn = fsRdWrPerm;
+    OSErr opened = PBHOpen(&pb, false);
+    ParamBlockRec out;
+    memset(&out, 0, sizeof(out));
+    out.ioParam.ioRefNum = pb.ioParam.ioRefNum;
+    out.ioParam.ioPosMode = fsFromLEOF;
+    out.ioParam.ioBuffer = (Ptr)NewPtrClear(1000);
+    out.ioParam.ioReqCount = 1000;
+    OSErr written = opened ? opened : PBWrite(&out, false);
+    if(!opened)
+        PBClose(&out, false);
+
+    setrlimit(RLIMIT_FSIZE, &limit);
+    std::signal(SIGXFSZ, handler);
+
+    EXPECT_EQ(dskFulErr, changed);
+    EXPECT_EQ(noErr, opened);
+    EXPECT_EQ(dskFulErr, written);
+    EXPECT_EQ(text, read("first"));
+    EXPECT_EQ(before, count());
+
+    EXPECT_EQ(noErr, info(PSTR("first"), true));
+    EXPECT_EQ(text, read("first"));
+}
+#endif

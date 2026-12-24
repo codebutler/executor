@@ -15,6 +15,13 @@ class OpenFile;
 
 using CNID = int32_t;
 
+/** Throws what a failed call of the host's is on a Mac. */
+[[noreturn]] void throwHostError(int hostError);
+
+/** Renames a file or a folder of the host's. What is called `to` already stays,
+    also when no directory listing of ours has it yet: that is dupFNErr. */
+void renameWithoutReplacing(const fs::path& from, const fs::path& to);
+
 class Item;
 class DirectoryItem;
 class FileItem;

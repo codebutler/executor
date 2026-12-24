@@ -57,7 +57,9 @@ MacResourceFork::MacResourceFork(fs::path path, int8_t permission)
 
 MacResourceFork::MacResourceFork(fs::path path, create_t)
 {
-    fd = open(path.string().c_str(), O_RDWR | O_CREAT, 0644);
+    fd = open(path.string().c_str(), O_RDWR | O_CREAT | O_EXCL, 0644);
+    if(fd < 0)
+        throwHostError(errno);
 
         // Note:
         // I'm tempted to initialize type and creator to 0,

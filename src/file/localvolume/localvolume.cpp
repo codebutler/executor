@@ -275,63 +275,91 @@ FileItemPtr LocalVolume::upgradeItem(FileItemPtr item, ItemFactory *betterFactor
         }
     }
 
+    /** Gives everybody who has the file open the one that is there now. */
+    auto attach = [&](const FileItemPtr& now) {
+        for(int i = 0; i < NFCB; i++)
+        {
+            if(ROMlib_fcblocks[i].fdfnum == cnid
+               && ROMlib_fcblocks[i].fcvptr == &vcb)
+            {
+                FCBExtension& fcbx = fcbExtensions[i];
+                assert(fcbx.refNum == i * 94 + 2);
+                fcbx.file = now;
+
+                int8_t perm = (fcbx.fcb->fcbMdRByt & WRITEBIT) ? fsRdWrPerm : fsRdPerm;
+
+                if(fcbx.fcb->fcbMdRByt & RESOURCEBIT)
+                    fcbx.access = now->openRF(perm);
+                else
+                    fcbx.access = now->open(perm);
+            }
+        }
+    };
+
     fs::path path = item->path();
     fs::path tempPath = path.parent_path() / fs::unique_path();
 
     itemCache->flushItem(item);
-    item->moveItem(tempPath, mac_string_view());
-    betterFactory->createFile(path);
-    auto newItem = std::dynamic_pointer_cast<FileItem>(itemCache->tryResolve(cnid));
-
-    assert(newItem->cnid() == cnid);
-
-    auto copydata = [](const std::unique_ptr<OpenFile>& from, const std::unique_ptr<OpenFile>& to) {
-        size_t sz = from->getEOF();
-        to->setEOF(sz);
-
-        const size_t bufSize = 1024 * 1024;
-        std::unique_ptr<uint8_t[]> buffer(new uint8_t[bufSize]);
-        for(size_t offset = 0; offset < sz; offset += bufSize)
-        {
-            size_t sz1 = std::min(bufSize, sz - offset);
-            from->read(offset, buffer.get(), sz1);
-            to->write(offset, buffer.get(), sz1);
-        }
-    };
-
+    FileItemPtr newItem;
+    bool isCreated = false;
     try
     {
+        item->moveItem(tempPath, mac_string_view());
+        betterFactory->createFile(path);
+        isCreated = true;
+        newItem = std::dynamic_pointer_cast<FileItem>(itemCache->tryResolve(cnid));
+        if(!newItem)
+            throw OSErrorException(ioErr);
+
+        assert(newItem->cnid() == cnid);
+
+        auto copydata = [](const std::unique_ptr<OpenFile>& from, const std::unique_ptr<OpenFile>& to) {
+            size_t sz = from->getEOF();
+            to->setEOF(sz);
+
+            const size_t bufSize = 1024 * 1024;
+            std::unique_ptr<uint8_t[]> buffer(new uint8_t[bufSize]);
+            for(size_t offset = 0; offset < sz; offset += bufSize)
+            {
+                size_t sz1 = std::min(bufSize, sz - offset);
+                if(from->read(offset, buffer.get(), sz1) != sz1)
+                    throw OSErrorException(ioErr);
+                to->write(offset, buffer.get(), sz1);
+            }
+        };
+
         copydata(item->open(fsRdPerm), newItem->open(fsRdWrPerm));
         copydata(item->openRF(fsRdPerm), newItem->openRF(fsRdWrPerm));
+        newItem->setInfo(item->getInfo());
     }
-    catch(const std::exception& e)
+    catch(...)
     {
-        std::cout << e.what() << std::endl;
+        // What was copied so far goes, and the file is what it was. Only when that
+        // cannot be done is it left under its other name: it is never deleted.
+        if(newItem)
+            itemCache->flushItem(newItem);
+        try
+        {
+            if(newItem)
+                newItem->deleteItem();
+            else if(isCreated)
+                fs::remove(path);
+            if(item->path() != path)
+                item->moveItem(path, mac_string_view());
+        }
+        catch(const std::exception& e)
+        {
+            std::cerr << "the file is now " << item->path() << ": " << e.what() << std::endl;
+        }
+        itemCache->flushDirectoryCache(item->parID());
+        attach(item);
+        throw;
     }
-    newItem->setInfo(item->getInfo());
     item->deleteItem();
-
 
     newItem->resWriteAccessRefNum = item->resWriteAccessRefNum;
     newItem->dataWriteAccessRefNum = item->dataWriteAccessRefNum;
-
-    for(int i = 0; i < NFCB; i++)
-    {
-        if(ROMlib_fcblocks[i].fdfnum == cnid
-           && ROMlib_fcblocks[i].fcvptr == &vcb)
-        {
-            FCBExtension& fcbx = fcbExtensions[i];
-            assert(fcbx.refNum == i * 94 + 2);
-            fcbx.file = newItem;
-
-            int8_t perm = (fcbx.fcb->fcbMdRByt & WRITEBIT) ? fsRdWrPerm : fsRdPerm;
-
-            if(fcbx.fcb->fcbMdRByt & RESOURCEBIT)
-                fcbx.access = newItem->openRF(perm);
-            else
-                fcbx.access = newItem->open(perm);
-        }
-    }
+    attach(newItem);
 
     return newItem;
 }
@@ -563,7 +591,8 @@ void LocalVolume::PBDirCreate(HParmBlkPtr pb)
 {
     auto [parent, name] = resolveForCreate(pb->ioParam.ioNamePtr, pb->fileParam.ioVRefNum, pb->fileParam.ioDirID);
     fs::path fn = toUnicodeFilename(name);
-    fs::create_directory(parent->path() / fn);
+    if(!fs::create_directory(parent->path() / fn))
+        throw OSErrorException(dupFNErr);
 
     itemCache->flushDirectoryCache(parent);
 

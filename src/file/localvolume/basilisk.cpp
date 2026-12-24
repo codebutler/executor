@@ -87,7 +87,7 @@ void BasiliskFileItem::moveItem(const fs::path& newPath, mac_string_view newName
     fs::path rsrcNew = newPath.parent_path() / ".rsrc" / newPath.filename();
     fs::path finfNew = newPath.parent_path() / ".finf" / newPath.filename();
 
-    fs::rename(path(), newPath);
+    renameWithoutReplacing(path(), newPath);
 
     boost::system::error_code ec;
     fs::rename(rsrcOld, rsrcNew, ec);
