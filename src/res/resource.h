@@ -209,12 +209,6 @@ struct dcomp_info_t
     GUEST<INTEGER> dcmpID;
 };
 
-struct res_sorttype_t
-{
-    LONGINT diskoff;
-    resref *rrptr;
-};
-
 static_assert(sizeof(reshead) == 16);
 static_assert(sizeof(rsrvrec) == 240);
 static_assert(sizeof(resmap) == 28);
