@@ -78,6 +78,7 @@ private:
     std::optional<std::string> known_; /* the last text of another program */
     bool theirs_ = false; /* that is newer than the program's scrap */
     std::optional<std::string> unheard_; /* a copy that may have been refused */
+    std::optional<std::string> mine_; /* the text in the program's scrap */
 
     std::string ownKind() const { return ownKind_ + std::to_string(copies_); }
     void set(std::string text);

@@ -211,7 +211,7 @@ void Clipboard::copy(std::string text)
 {
     theirs_ = false;
     heard_ = false;
-    unheard_ = text;
+    unheard_ = mine_ = text;
     post_([this, text = std::move(text)] { set(text); });
 }
 
@@ -219,6 +219,7 @@ void Clipboard::emptied()
 {
     theirs_ = false;
     unheard_.reset();
+    mine_.reset();
 }
 
 void Clipboard::set(std::string text)
@@ -247,6 +248,15 @@ bool Clipboard::news()
     }
     const bool has = hasText_, nobodys = nobodys_;
     auto text = has ? read() : std::nullopt;
+    if(text && text == mine_)
+    {
+        /* Its own copy, without the type it is known by: some compositors hand
+         * a program in a sandbox only the plain ones. The scrap has more. */
+        unheard_.reset();
+        known_.reset();
+        theirs_ = false;
+        return false;
+    }
     if(text && text != known_)
     {
         known_ = std::move(text);
