@@ -190,6 +190,9 @@ set(file_sources
     file/localvolume/itemcache.h
     file/localvolume/itemcache.cpp
 
+    file/localvolume/kept.h
+    file/localvolume/kept.cpp
+
     file/localvolume/basilisk.h
     file/localvolume/basilisk.cpp
     file/localvolume/appledouble.h

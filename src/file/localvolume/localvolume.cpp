@@ -14,6 +14,7 @@
 #include "simplecnidmapper.h"
 #include "lmdbcnidmapper.h"
 #include "itemcache.h"
+#include "kept.h"
 
 #include <algorithm>
 #include <map>
@@ -68,6 +69,8 @@ LocalVolume::LocalVolume(VCB& vcb, fs::path root)
 
 bool LocalVolume::isHidden(const fs::directory_entry& e)
 {
+    if(kept::isOurs(e.path().filename()))
+        return true;
     for(auto& itemFactory : itemFactories)
     {
         if(itemFactory->isHidden(e))
@@ -275,6 +278,8 @@ FileItemPtr LocalVolume::upgradeItem(FileItemPtr item, ItemFactory *betterFactor
 
     newItem->resWriteAccessRefNum = item->resWriteAccessRefNum;
     newItem->dataWriteAccessRefNum = item->dataWriteAccessRefNum;
+    newItem->changed = item->changed;
+    newItem->copyFolder = item->copyFolder;
 
     for(int i = 0; i < NFCB; i++)
     {
@@ -517,6 +522,7 @@ void LocalVolume::createCommon(NonexistentFile file)
     fs::path newPath = file.parent->path() / toUnicodeFilename(file.name);
     clearName(newPath);
     defaultItemFactory->createFile(newPath);
+    kept::noteMade(newPath);
     itemCache->flushDirectoryCache(file.parent);
 }
 void LocalVolume::PBCreate(ParmBlkPtr pb)
@@ -616,11 +622,32 @@ void LocalVolume::PBRead(ParmBlkPtr pb)
     if(act < req)
         throw OSErrorException(eofErr);
 }
+
+void LocalVolume::keepBefore(const FileItemPtr& file)
+{
+    if(!kept::isOn() || file->changed)
+        return;
+    file->changed = true;
+    try
+    {
+        // Of a file that is new and empty nothing can be lost.
+        if(file->open(fsRdPerm)->getEOF() == 0 && file->openRF(fsRdPerm)->getEOF() == 0)
+            return;
+    }
+    catch(const std::exception&)
+    {
+        // (It may be one that can only be written to.)
+    }
+    file->copyFolder = kept::copy(file->path(), file->otherParts());
+}
+
 void LocalVolume::PBWrite(ParmBlkPtr pb)
 {
     pb->ioParam.ioActCount = 0;
     setFPosCommon(pb, false);
     auto& fcbx = getFCBX(pb->ioParam.ioRefNum);
+    if(fcbx.access->canWrite() && pb->ioParam.ioReqCount > 0)
+        keepBefore(fcbx.file);
     
     
     size_t n;
@@ -649,7 +676,23 @@ void LocalVolume::PBClose(ParmBlkPtr pb)
         fcbx.file->dataWriteAccessRefNum = -1;
 
     auto access = std::move(fcbx.access);
+    FileItemPtr file = std::move(fcbx.file);
     fcbx = FCBExtension();
+
+    struct Closed
+    {
+        FileItemPtr file;
+        ~Closed()
+        {
+            // By both forks, and after the host has said what it has to say.
+            if(file->resWriteAccessRefNum > 0 || file->dataWriteAccessRefNum > 0)
+                return;
+            if(!file->copyFolder.empty())
+                kept::noteClosed(file->copyFolder, file->path());
+            file->copyFolder.clear();
+            file->changed = false;
+        }
+    } closed { std::move(file) };
     access->close();    // The file is closed for the program, whatever this says.
 }
 
@@ -716,6 +759,8 @@ void LocalVolume::PBGetEOF(ParmBlkPtr pb)
 void LocalVolume::PBSetEOF(ParmBlkPtr pb)
 {
     auto& fcbx = getFCBX(pb->ioParam.ioRefNum);
+    if(fcbx.access->canWrite() && size_t(pb->ioParam.ioMisc) != fcbx.access->getEOF())
+        keepBefore(fcbx.file);
     try
     {
         fcbx.access->setEOF(pb->ioParam.ioMisc);

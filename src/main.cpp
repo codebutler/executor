@@ -35,6 +35,7 @@
 #include <quickdraw/image.h>
 #include <rsys/dump.h>
 #include <file/file.h>
+#include <file/localvolume/kept.h>
 #include <ctl/ctl.h>
 #include <print/print.h>
 #include <mman/memsize.h>
@@ -304,6 +305,7 @@ static std::vector<std::string> parseCommandLine(int& argc, char **argv)
         ;
     desc.add(sound);
 
+    std::string keepList, keepPrefix;
     po::options_description misc("Miscellaneous");
     misc.add_options()
         ("noclock", po::bool_switch(&ROMlib_noclock), "disable timer interrupt")
@@ -338,6 +340,10 @@ static std::vector<std::string> parseCommandLine(int& argc, char **argv)
             "except as specified by the MacVolumes environment variable"
         )
 #endif
+        ("keep-list", po::value(&keepList), "keep what programs delete or write over, "
+            "in folders beside the files, and add to this file what was put where; needs "
+            "--keep-prefix")
+        ("keep-prefix", po::value(&keepPrefix), "how the names of those folders begin")
         ("nobrowser", po::bool_switch(&ROMlib_nobrowser), "don't run Browser")
         ("sticky", po::bool_switch(&ROMlib_sticky_menus_p), "sticky menus")
         ;
@@ -354,6 +360,13 @@ static std::vector<std::string> parseCommandLine(int& argc, char **argv)
         po::variables_map vm;
         po::store(parsed, vm);
         po::notify(vm);
+        if(keepList.empty() != keepPrefix.empty() || keepPrefix.find('/') != std::string::npos)
+        {
+            std::cerr << "--keep-list and --keep-prefix go together, and the prefix is part of a name."
+                      << std::endl;
+            throw SilentBadArgException();
+        }
+        kept::configure(keepList, keepPrefix);
 
         std::cout << argc << ":";
         for(int i = 0; i < argc; i++)

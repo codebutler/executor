@@ -310,7 +310,7 @@ static Boolean OSEventCommon(INTEGER evmask, EventRecord *eventp,
     if(send_application_open_aevt_p
        && application_accepts_open_app_aevt_p)
     {
-        ProcessSerialNumber psn;
+        ProcessSerialNumber psn = {};
         OSErr err;
 
         GetCurrentProcess(&psn);

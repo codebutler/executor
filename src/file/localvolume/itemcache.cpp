@@ -1,6 +1,7 @@
 #include "itemcache.h"
 #include "item.h"
 #include "cnidmapper.h"
+#include "kept.h"
 #include <OSUtil.h>
 #include <set>
 #include <iostream>
@@ -195,11 +196,35 @@ ItemPtr ItemCache::tryResolve(fs::path inPath)
 
 void ItemCache::deleteItem(ItemPtr item)
 {
-    item->deleteItem();
-    
+    // (Of a link only the link goes, and a folder is asked whether it can.)
+    if(kept::isOn() && std::dynamic_pointer_cast<FileItem>(item)
+        && !fs::is_symlink(fs::symlink_status(item->path())))
+        kept::remove(item->path(), item->otherParts());
+    else
+        item->deleteItem();
+
     items_.erase(item->cnid());
     cnidMapper_->deleteCNID(item->cnid());
     flushDirectoryCache(item->parID());
+}
+
+/** With a folder goes what is in it, also a file that is open. */
+void ItemCache::noteMoved(const ItemPtr& item, const fs::path& oldPath)
+{
+    if(std::dynamic_pointer_cast<DirectoryItem>(item))
+        for(const auto& [cnid, weakItem] : items_)
+            if(auto inner = weakItem.lock(); inner && inner != item)
+            {
+                const fs::path& path = inner->path();
+                auto [oldIter, pathIter] = std::mismatch(oldPath.begin(), oldPath.end(), path.begin(), path.end());
+                if(oldIter != oldPath.end())
+                    continue;
+                fs::path newPath = item->path();
+                for(; pathIter != path.end(); ++pathIter)
+                    newPath /= *pathIter;
+                inner->noteFolderMoved(newPath);
+            }
+    kept::noteMoved(oldPath, item->path());
 }
 
 void ItemCache::renameItem(ItemPtr item, mac_string_view newName)
@@ -208,7 +233,9 @@ void ItemCache::renameItem(ItemPtr item, mac_string_view newName)
     flushDirectoryCache(item->parID());
     cnidMapper_->moveCNID(item->cnid(), 0, newName, 
         [&] {
+            const fs::path oldPath = item->path();
             item->moveItem(newPath, newName);
+            noteMoved(item, oldPath);
             return item->path();
         });
 
@@ -221,7 +248,9 @@ void ItemCache::moveItem(ItemPtr item, DirectoryItemPtr newParent)
     fs::path newPath = newParent->path() / item->path().filename();
     cnidMapper_->moveCNID(item->cnid(), newParent->cnid(), mac_string_view(), 
         [&] {
+            const fs::path oldPath = item->path();
             item->moveItem(newPath, mac_string_view());
+            noteMoved(item, oldPath);
             return item->path();
         });
 }

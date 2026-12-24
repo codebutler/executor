@@ -80,11 +80,15 @@ public:
     virtual void deleteItem();
     virtual void moveItem(const fs::path& newPath, mac_string_view newName);
 
+    /** The other files that belong to it, some of which may not be there. */
+    virtual std::vector<fs::path> otherParts() const { return {}; }
+
     virtual ItemInfo getInfo();
     virtual void setInfo(ItemInfo info);
 
         // for use by ItemCache only
     void noteItemFlushed() { cnid_ = -1; }
+    void noteFolderMoved(const fs::path& newPath) { path_ = newPath; }
 };
 
 
@@ -149,6 +153,11 @@ class FileItem : public Item
     friend class Executor::LocalVolume;
     short dataWriteAccessRefNum = -1;
     short resWriteAccessRefNum = -1;
+
+    /** Whether it was written to since the last time nobody had it open to write,
+        and the folder with a copy of what it was before (see kept.h). */
+    bool changed = false;
+    fs::path copyFolder;
 
 public:
     using Item::Item;

@@ -27,5 +27,6 @@ public:
 
     virtual void deleteItem() override;
     virtual void moveItem(const fs::path& newPath, mac_string_view newName) override;
+    virtual std::vector<fs::path> otherParts() const override;
 };
 } // namespace Executor

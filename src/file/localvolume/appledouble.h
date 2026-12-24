@@ -41,6 +41,7 @@ public:
 
     virtual void deleteItem() override;
     virtual void moveItem(const fs::path& newPath, mac_string_view newName) override;
+    virtual std::vector<fs::path> otherParts() const override;
 };
 
 class AppleSingleItemFactory : public ItemFactory
@@ -101,6 +102,7 @@ public:
     size_t write(uint32_t entryId, size_t offset, void *p, size_t n);
     void flush();
     void close();
+    bool canWrite() const { return file->canWrite(); }
 };
 
 class AppleSingleDoubleFork : public OpenFile
@@ -118,5 +120,6 @@ public:
     virtual size_t write(size_t offset, void *p, size_t n) override;
     virtual void flush() override;
     virtual void close() override;
+    virtual bool canWrite() const override { return !readOnly && file->canWrite(); }
 };
 } // namespace Executor
