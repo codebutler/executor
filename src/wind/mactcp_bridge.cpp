@@ -684,6 +684,20 @@ bool parkPending(uint32_t pb, uint32_t comp, int fd, uint32_t rcvBuff, uint16_t 
   }
   return false;
 }
+// The stream goes, and what still waits for it hears that: another one may get
+// its number.
+void endPending(int fd) {
+  for (Pending& p : g_pending) {
+    if (!p.used || p.fd != fd) continue;
+    p.used = false;
+    wrW(guestPtr(p.pb), p.off_rcvBuffLen, 0);
+    callCompletion(p.pb, p.completion, meConnectionTerminated);
+  }
+}
+// 0 when there is none: the program looks at ioResult itself.
+uint32_t completionOf(ParmBlkPtr pbp) {
+  return pbp->ioParam.ioCompletion ? US_TO_SYN68K(pbp->ioParam.ioCompletion) : 0;
+}
 bool anyPending() {
   for (int i = 0; i < MAX_PENDING; i++) if (g_pending[i].used) return true;
   return false;
@@ -704,8 +718,11 @@ bool g_vblInstalled = false;
 syn68k_addr_t vblPoll(syn68k_addr_t /*addr*/, void* /*arg*/) {
   // Drain parked async TCPRcvs first (no ASR / no notifyProc required).
   for (int i = 0; i < MAX_PENDING; i++) {
-    if (g_pending[i].used && tryCompletePending(g_pending[i]))
-      g_pending[i].used = false;
+    if (!g_pending[i].used) continue;
+    // Its completion may ask for more, or let the stream go.
+    Pending waiting = g_pending[i];
+    g_pending[i].used = false;
+    if (!tryCompletePending(waiting)) g_pending[i].used = true;
   }
   // ASR edge-detect: apps that register TCPCreate.notifyProc wait for
   // TCPDataArrival before posting TCPRcv. Flynn does NOT (notify=0) — it
@@ -1055,7 +1072,7 @@ static OSErr C_mactcp_ctl(ParmBlkPtr pbp, DCtlPtr /*dcp*/) {
       if (!s) MACTCP_COMPLETE(pbp, meInvalidStreamPtr);
       // Async: try non-blocking; if data is buffered complete inline, else park
       // for the VBL poll and return inProgress (control back to the guest now).
-      if (async && pbp->ioParam.ioCompletion) {
+      if (async) {
         uint16_t want = rdW(pb, off_recv_rcvBuffLen);
         uint32_t rcvBuff = rdL(pb, off_recv_rcvBuff);
         int mask = net_round(OP_SOCK_POLL, (int)sp, 0, nullptr, 0, 0, nullptr, 0, nullptr);
@@ -1067,8 +1084,9 @@ static OSErr C_mactcp_ctl(ParmBlkPtr pbp, DCtlPtr /*dcp*/) {
           MACTCP_COMPLETE(pbp, meConnectionClosing);
         }
         ensureVblInstalled();
-        parkPending(US_TO_SYN68K(pbp), US_TO_SYN68K(pbp->ioParam.ioCompletion),
-                    (int)sp, rcvBuff, want, off_recv_rcvBuffLen, rdB(pb, off_recv_commandTimeout));
+        if (!parkPending(US_TO_SYN68K(pbp), completionOf(pbp), (int)sp, rcvBuff,
+                         want, off_recv_rcvBuffLen, rdB(pb, off_recv_commandTimeout)))
+          MACTCP_COMPLETE(pbp, meInsufficientResources);
         pbp->ioParam.ioResult = meInProgress; // guest polls ioResult / awaits completion
         return meInProgress;
       }
@@ -1083,6 +1101,7 @@ static OSErr C_mactcp_ctl(ParmBlkPtr pbp, DCtlPtr /*dcp*/) {
     case csTCPRelease: {
       if (getStream(sp)) {
         net_round(OP_SOCK_CLOSE, (int)sp, 0, nullptr, 0, 0, nullptr, 0, nullptr);
+        endPending((int)sp);
         freeStream(sp);
       }
       MACTCP_COMPLETE(pbp, meNoErr);
@@ -1111,12 +1130,12 @@ static OSErr C_mactcp_ctl(ParmBlkPtr pbp, DCtlPtr /*dcp*/) {
     case csUDPRead: {
       if (!getStream(sp)) MACTCP_COMPLETE(pbp, meInvalidStreamPtr);
       // As TCPRcv does.
-      if (async && pbp->ioParam.ioCompletion
-          && !net_round(OP_SOCK_POLL, (int)sp, 0, nullptr, 0, 0, nullptr, 0, nullptr)) {
+      if (async && !net_round(OP_SOCK_POLL, (int)sp, 0, nullptr, 0, 0, nullptr, 0, nullptr)) {
         ensureVblInstalled();
-        parkPending(US_TO_SYN68K(pbp), US_TO_SYN68K(pbp->ioParam.ioCompletion), (int)sp,
-                    rdL(pb, off_udpr_rcvBuff), rdW(pb, off_udpr_rcvBuffLen),
-                    off_udpr_rcvBuffLen, rdW(pb, off_udpr_timeOut));
+        if (!parkPending(US_TO_SYN68K(pbp), completionOf(pbp), (int)sp,
+                         rdL(pb, off_udpr_rcvBuff), rdW(pb, off_udpr_rcvBuffLen),
+                         off_udpr_rcvBuffLen, rdW(pb, off_udpr_timeOut)))
+          MACTCP_COMPLETE(pbp, meInsufficientResources);
         pbp->ioParam.ioResult = meInProgress;
         return meInProgress;
       }
@@ -1125,6 +1144,7 @@ static OSErr C_mactcp_ctl(ParmBlkPtr pbp, DCtlPtr /*dcp*/) {
     case csUDPRelease: {
       if (getStream(sp)) {
         net_round(OP_SOCK_CLOSE, (int)sp, 0, nullptr, 0, 0, nullptr, 0, nullptr);
+        endPending((int)sp);
         freeStream(sp);
       }
       MACTCP_COMPLETE(pbp, meNoErr);
