@@ -6,6 +6,7 @@
 
 #include <memory>
 #include <map>
+#include <vector>
 
 namespace Executor
 {
@@ -21,6 +22,14 @@ using CNID = int32_t;
 /** Renames a file or a folder of the host's. What is called `to` already stays,
     also when no directory listing of ours has it yet: that is dupFNErr. */
 void renameWithoutReplacing(const fs::path& from, const fs::path& to);
+
+/** Renames what is left there of a file that is gone, to a name that is free. */
+void setAside(const fs::path& path);
+
+/** Moves a file and the other files that belong to it, or none of them.
+    Never over the file `to`; an old part that is in the way is set aside. */
+struct FilePart { fs::path from, to; };
+void moveTogether(const fs::path& from, const fs::path& to, const std::vector<FilePart>& parts);
 
 class Item;
 class DirectoryItem;
@@ -87,6 +96,12 @@ public:
         const fs::directory_entry& e, mac_string_view macname) = 0;
     virtual void createFile(const fs::path& newPath)
         { throw std::logic_error("createFile unimplemented"); }
+
+    /** Gives a file that has only data the place for a type and for resources.
+        The file itself is neither moved nor copied, so nothing that goes wrong
+        here can harm it: then it is what it was. */
+    virtual void addParts(const fs::path& path, const ItemInfo& info)
+        { throw std::logic_error("addParts unimplemented"); }
 };
 
 

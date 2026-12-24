@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <iostream>
+#include <string>
 
 #ifdef __linux__
 #include <fcntl.h>
@@ -49,6 +50,62 @@ void Executor::renameWithoutReplacing(const fs::path& from, const fs::path& to)
     if(fs::exists(fs::symlink_status(to)))
         throw OSErrorException(dupFNErr);
     fs::rename(from, to);
+}
+
+void Executor::setAside(const fs::path& path)
+{
+    for(int i = 1; ; i++)
+    {
+        fs::path other = path;
+        other += i == 1 ? "~" : "~" + std::to_string(i);
+        try
+        {
+            renameWithoutReplacing(path, other);
+            return;
+        }
+        catch(const OSErrorException& e)
+        {
+            if(e.code != dupFNErr || i == 100)
+                throw;
+        }
+    }
+}
+
+void Executor::moveTogether(const fs::path& from, const fs::path& to, const std::vector<FilePart>& parts)
+{
+    renameWithoutReplacing(from, to);
+
+    std::vector<FilePart> moved = {{ from, to }};
+    try
+    {
+        for(const auto& part : parts)
+        {
+            // Asked only now: there are hosts where the parts go along by themselves.
+            if(!fs::exists(fs::symlink_status(part.from)))
+                continue;
+            fs::create_directory(part.to.parent_path());
+            if(fs::exists(fs::symlink_status(part.to)))
+                setAside(part.to);
+            renameWithoutReplacing(part.from, part.to);
+            moved.push_back(part);
+        }
+    }
+    catch(...)
+    {
+        // Without its other parts a file loses its type and its resources.
+        for(auto it = moved.rbegin(); it != moved.rend(); ++it)
+        {
+            try
+            {
+                renameWithoutReplacing(it->to, it->from);
+            }
+            catch(const std::exception& e)
+            {
+                std::cerr << it->from << " is now " << it->to << ": " << e.what() << std::endl;
+            }
+        }
+        throw;
+    }
 }
 
 Item::Item(ItemCache& itemcache, CNID parID, CNID cnid, fs::path p, mac_string_view name)

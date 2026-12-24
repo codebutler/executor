@@ -9,6 +9,8 @@ using namespace Executor;
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/xattr.h>
+#include <cerrno>
+#include <vector>
 
 class MacResourceFork : public OpenFile
 {
@@ -101,15 +103,21 @@ void MacResourceFork::setEOF(size_t sz)
 
     if(sz > curSz)
     {
-        fsetxattr(fd, XATTR_RESOURCEFORK_NAME, "", 1, sz - 1, 0);
+        if(fsetxattr(fd, XATTR_RESOURCEFORK_NAME, "", 1, sz - 1, 0) != 0)
+            throwHostError(errno);
     }
     else if(sz < curSz)
     {
-        void *buf = malloc(sz);
-        fgetxattr(fd, XATTR_RESOURCEFORK_NAME, buf, sz, 0, 0);
-        fremovexattr(fd, XATTR_RESOURCEFORK_NAME, 0);
-        fsetxattr(fd, XATTR_RESOURCEFORK_NAME, buf, sz, 0, 0);
-        free(buf);
+        std::vector<char> all(curSz);
+        if(fgetxattr(fd, XATTR_RESOURCEFORK_NAME, all.data(), curSz, 0, 0) != curSz
+            || fremovexattr(fd, XATTR_RESOURCEFORK_NAME, 0) != 0)
+            throwHostError(errno);
+        if(sz && fsetxattr(fd, XATTR_RESOURCEFORK_NAME, all.data(), sz, 0, 0) != 0)
+        {
+            int error = errno;
+            fsetxattr(fd, XATTR_RESOURCEFORK_NAME, all.data(), curSz, 0, 0);
+            throwHostError(error);
+        }
     }
 }
 
@@ -122,7 +130,7 @@ size_t MacResourceFork::write(size_t offset, void *p, size_t n)
 {
     int success = fsetxattr(fd, XATTR_RESOURCEFORK_NAME, p, n, offset, 0);
     if(success < 0)
-        throw OSErrorException(ioErr);
+        throwHostError(errno);
     return n;
 }
 
@@ -146,6 +154,13 @@ void MacItemFactory::createFile(const fs::path& path)
     MacResourceFork data(path, MacResourceFork::create);
 }
 
+void MacItemFactory::addParts(const fs::path& path, const ItemInfo& info)
+{
+    // One call, which writes all of it or nothing.
+    if(setxattr(path.string().c_str(), XATTR_FINDERINFO_NAME, &info, 32, 0, XATTR_CREATE) != 0)
+        throwHostError(errno);
+}
+
 std::unique_ptr<OpenFile> MacFileItem::open(int8_t permission)
 {
     return std::make_unique<PlainDataFork>(path(), permission);
@@ -166,8 +181,7 @@ ItemInfo MacFileItem::getInfo()
 void MacFileItem::setInfo(ItemInfo info)
 {
     FileItem::setInfo(info);
-    setxattr(path().string().c_str(), XATTR_FINDERINFO_NAME, &info, 32, 0, 0);
-    
-    // TODO: errors
+    if(setxattr(path().string().c_str(), XATTR_FINDERINFO_NAME, &info, 32, 0, 0) != 0)
+        throwHostError(errno);
 }
 #endif

@@ -19,6 +19,7 @@ public:
     virtual ItemPtr createItemForDirEntry(ItemCache& itemcache, CNID parID, CNID cnid,
         const fs::directory_entry& e, mac_string_view macname) override;
     virtual void createFile(const fs::path& newPath) override;
+    virtual void addParts(const fs::path& path, const ItemInfo& info) override;
 };
 
 class AppleSingleDoubleFile;
@@ -28,7 +29,7 @@ class AppleDoubleFileItem : public FileItem
     std::weak_ptr<AppleSingleDoubleFile> openedFile;
     AppleDoubleScheme scheme;
 
-    std::shared_ptr<AppleSingleDoubleFile> access(int8_t permission);
+    std::shared_ptr<AppleSingleDoubleFile> access();
 public:
     AppleDoubleFileItem(AppleDoubleScheme scheme, ItemCache& itemcache, CNID parID, CNID cnid, fs::path p, mac_string_view name = {});
 
@@ -53,7 +54,7 @@ class AppleSingleFileItem : public FileItem
 {
     std::weak_ptr<AppleSingleDoubleFile> openedFile;
 
-    std::shared_ptr<AppleSingleDoubleFile> access(int8_t permission);
+    std::shared_ptr<AppleSingleDoubleFile> access();
 public:
     using FileItem::FileItem;
 
@@ -77,6 +78,7 @@ class AppleSingleDoubleFile
 
     using EntryDescriptorIterator = std::vector<EntryDescriptor>::iterator;
     EntryDescriptorIterator findEntry(uint32_t entryId);
+    void reserve(size_t end);
     EntryDescriptorIterator setEOFCommon(uint32_t entryId, size_t sz, bool allowShrink);
 
 public:
@@ -101,8 +103,9 @@ class AppleSingleDoubleFork : public OpenFile
 {
     std::shared_ptr<AppleSingleDoubleFile> file;
     uint32_t entryId;
+    bool readOnly;
 public:
-    AppleSingleDoubleFork(std::shared_ptr<AppleSingleDoubleFile> file, uint32_t entryId);
+    AppleSingleDoubleFork(std::shared_ptr<AppleSingleDoubleFile> file, uint32_t entryId, int8_t permission);
     ~AppleSingleDoubleFork();
 
     virtual size_t getEOF() override;

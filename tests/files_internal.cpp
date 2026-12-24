@@ -145,47 +145,111 @@ TEST_F(HostFolder, renameKeepsAFileThatCameMeanwhile)
     EXPECT_EQ("one", read("third"));
 }
 
+#ifndef __APPLE__
+TEST_F(HostFolder, aFileKeepsItsOtherPart)
+{
+    EXPECT_EQ(noErr, info(PSTR("first"), true));
+    const std::string part = read("%first");
+    EXPECT_NE("", part);
+    EXPECT_EQ("one", read("first"));
+
+    EXPECT_EQ(noErr, rename(PSTR("first"), PSTR("third")));
+    EXPECT_EQ(part, read("%third"));
+    EXPECT_FALSE(fs::exists(dir / "%first"));
+
+    // What is left there of a file that is gone is not the new file's.
+    fs::rename(dir / "%third", dir / "%fourth");
+    EXPECT_EQ(noErr, create(PSTR("fourth")));
+    EXPECT_EQ(part, read("%fourth~"));
+}
+
+TEST_F(HostFolder, aFileThatIsOnlyCalledLikeAnOtherPartStays)
+{
+    write("%first", "mine");
+    EXPECT_EQ(dupFNErr, info(PSTR("first"), true));
+    EXPECT_EQ("mine", read("%first"));
+    EXPECT_EQ("one", read("first"));
+
+    write("%second", "mine too");
+    EXPECT_EQ(dupFNErr, create(PSTR("second")));
+    EXPECT_EQ(dupFNErr, rename(PSTR("first"), PSTR("second")));
+    EXPECT_EQ("mine too", read("%second"));
+    EXPECT_EQ("one", read("first"));
+    EXPECT_FALSE(fs::exists(dir / "second"));
+}
+#endif
+
 #if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
-TEST_F(HostFolder, aFullDiskIsToldAndLosesNothing)
+namespace
+{
+/** Until it goes, no file may be longer than so: that fails as on a full disk. */
+class FullDisk
+{
+    rlimit limit;
+    void (*handler)(int);
+public:
+    explicit FullDisk(rlim_t longest)
+    {
+        getrlimit(RLIMIT_FSIZE, &limit);
+        handler = std::signal(SIGXFSZ, SIG_IGN);
+        rlimit small = limit;
+        small.rlim_cur = longest;
+        EXPECT_EQ(0, setrlimit(RLIMIT_FSIZE, &small));
+    }
+    ~FullDisk()
+    {
+        setrlimit(RLIMIT_FSIZE, &limit);
+        std::signal(SIGXFSZ, handler);
+    }
+};
+}
+
+#ifndef __APPLE__
+TEST_F(HostFolder, aTypeThatDoesNotFitChangesNothing)
 {
     const std::string text(100000, 'x');
     write("first", text);
     const size_t before = count();
 
-    // A file that may not grow further fails as on a full disk.
-    rlimit limit;
-    ASSERT_EQ(0, getrlimit(RLIMIT_FSIZE, &limit));
-    rlimit small = limit;
-    small.rlim_cur = 40000;
-    auto handler = std::signal(SIGXFSZ, SIG_IGN);
-    ASSERT_EQ(0, setrlimit(RLIMIT_FSIZE, &small));
+    OSErr changed;
+    {
+        FullDisk full(10);
+        changed = info(PSTR("first"), true);
+    }
+    EXPECT_EQ(dskFulErr, changed);
+    EXPECT_EQ(text, read("first"));
+    EXPECT_EQ(before, count());
 
-    // It gets its other part now, for which it is copied.
-    OSErr changed = info(PSTR("first"), true);
+    EXPECT_EQ(noErr, info(PSTR("first"), true));
+    EXPECT_EQ(text, read("first"));
+}
+#endif
+
+TEST_F(HostFolder, aWriteThatDoesNotFitIsTold)
+{
+    const std::string text(100000, 'x');
+    write("first", text);
 
     auto pb = block(PSTR("first"));
     pb.ioParam.ioPermssn = fsRdWrPerm;
-    OSErr opened = PBHOpen(&pb, false);
+    ASSERT_EQ(noErr, PBHOpen(&pb, false));
     ParamBlockRec out;
     memset(&out, 0, sizeof(out));
     out.ioParam.ioRefNum = pb.ioParam.ioRefNum;
     out.ioParam.ioPosMode = fsFromLEOF;
     out.ioParam.ioBuffer = (Ptr)NewPtrClear(1000);
     out.ioParam.ioReqCount = 1000;
-    OSErr written = opened ? opened : PBWrite(&out, false);
-    if(!opened)
-        PBClose(&out, false);
 
-    setrlimit(RLIMIT_FSIZE, &limit);
-    std::signal(SIGXFSZ, handler);
-
-    EXPECT_EQ(dskFulErr, changed);
-    EXPECT_EQ(noErr, opened);
+    OSErr changed, written;
+    {
+        FullDisk full(40000);
+        // The file is longer than that already, and is not written anew for a type.
+        changed = info(PSTR("first"), true);
+        written = PBWrite(&out, false);
+    }
+    PBClose(&out, false);
+    EXPECT_EQ(noErr, changed);
     EXPECT_EQ(dskFulErr, written);
-    EXPECT_EQ(text, read("first"));
-    EXPECT_EQ(before, count());
-
-    EXPECT_EQ(noErr, info(PSTR("first"), true));
     EXPECT_EQ(text, read("first"));
 }
 #endif

@@ -263,6 +263,19 @@ FileItemPtr LocalVolume::upgradeItem(FileItemPtr item, ItemFactory *betterFactor
 {
     CNID cnid = item->cnid();
 
+    // When this fails, nothing has changed, neither on the disk nor here.
+    betterFactory->addParts(item->path(), item->getInfo());
+
+    itemCache->flushItem(item);
+    auto newItem = std::dynamic_pointer_cast<FileItem>(itemCache->tryResolve(cnid));
+    if(!newItem || std::dynamic_pointer_cast<PlainFileItem>(newItem))
+        throw OSErrorException(ioErr);  // somebody else has taken it away meanwhile
+
+    assert(newItem->cnid() == cnid);
+
+    newItem->resWriteAccessRefNum = item->resWriteAccessRefNum;
+    newItem->dataWriteAccessRefNum = item->dataWriteAccessRefNum;
+
     for(int i = 0; i < NFCB; i++)
     {
         if(ROMlib_fcblocks[i].fdfnum == cnid
@@ -270,96 +283,13 @@ FileItemPtr LocalVolume::upgradeItem(FileItemPtr item, ItemFactory *betterFactor
         {
             FCBExtension& fcbx = fcbExtensions[i];
             assert(fcbx.refNum == i * 94 + 2);
-            fcbx.file = {};
-            fcbx.access = {};
+            fcbx.file = newItem;
+
+            // The data is in the same file as before, which stays open.
+            if(fcbx.fcb->fcbMdRByt & RESOURCEBIT)
+                fcbx.access = newItem->openRF((fcbx.fcb->fcbMdRByt & WRITEBIT) ? fsRdWrPerm : fsRdPerm);
         }
     }
-
-    /** Gives everybody who has the file open the one that is there now. */
-    auto attach = [&](const FileItemPtr& now) {
-        for(int i = 0; i < NFCB; i++)
-        {
-            if(ROMlib_fcblocks[i].fdfnum == cnid
-               && ROMlib_fcblocks[i].fcvptr == &vcb)
-            {
-                FCBExtension& fcbx = fcbExtensions[i];
-                assert(fcbx.refNum == i * 94 + 2);
-                fcbx.file = now;
-
-                int8_t perm = (fcbx.fcb->fcbMdRByt & WRITEBIT) ? fsRdWrPerm : fsRdPerm;
-
-                if(fcbx.fcb->fcbMdRByt & RESOURCEBIT)
-                    fcbx.access = now->openRF(perm);
-                else
-                    fcbx.access = now->open(perm);
-            }
-        }
-    };
-
-    fs::path path = item->path();
-    fs::path tempPath = path.parent_path() / fs::unique_path();
-
-    itemCache->flushItem(item);
-    FileItemPtr newItem;
-    bool isCreated = false;
-    try
-    {
-        item->moveItem(tempPath, mac_string_view());
-        betterFactory->createFile(path);
-        isCreated = true;
-        newItem = std::dynamic_pointer_cast<FileItem>(itemCache->tryResolve(cnid));
-        if(!newItem)
-            throw OSErrorException(ioErr);
-
-        assert(newItem->cnid() == cnid);
-
-        auto copydata = [](const std::unique_ptr<OpenFile>& from, const std::unique_ptr<OpenFile>& to) {
-            size_t sz = from->getEOF();
-            to->setEOF(sz);
-
-            const size_t bufSize = 1024 * 1024;
-            std::unique_ptr<uint8_t[]> buffer(new uint8_t[bufSize]);
-            for(size_t offset = 0; offset < sz; offset += bufSize)
-            {
-                size_t sz1 = std::min(bufSize, sz - offset);
-                if(from->read(offset, buffer.get(), sz1) != sz1)
-                    throw OSErrorException(ioErr);
-                to->write(offset, buffer.get(), sz1);
-            }
-        };
-
-        copydata(item->open(fsRdPerm), newItem->open(fsRdWrPerm));
-        copydata(item->openRF(fsRdPerm), newItem->openRF(fsRdWrPerm));
-        newItem->setInfo(item->getInfo());
-    }
-    catch(...)
-    {
-        // What was copied so far goes, and the file is what it was. Only when that
-        // cannot be done is it left under its other name: it is never deleted.
-        if(newItem)
-            itemCache->flushItem(newItem);
-        try
-        {
-            if(newItem)
-                newItem->deleteItem();
-            else if(isCreated)
-                fs::remove(path);
-            if(item->path() != path)
-                item->moveItem(path, mac_string_view());
-        }
-        catch(const std::exception& e)
-        {
-            std::cerr << "the file is now " << item->path() << ": " << e.what() << std::endl;
-        }
-        itemCache->flushDirectoryCache(item->parID());
-        attach(item);
-        throw;
-    }
-    item->deleteItem();
-
-    newItem->resWriteAccessRefNum = item->resWriteAccessRefNum;
-    newItem->dataWriteAccessRefNum = item->dataWriteAccessRefNum;
-    attach(newItem);
 
     return newItem;
 }

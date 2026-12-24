@@ -45,6 +45,18 @@ PlainDataFork::~PlainDataFork()
     //std::cout << "CLOSING FILE: " << fd << std::endl;
 }
 
+void PlainDataFork::flush()
+{
+#if defined(_WIN32)
+    int result = _commit(fd);
+#else
+    int result = fsync(fd);
+#endif
+    // Some file systems have no such thing, and say so.
+    if(result != 0 && errno != EINVAL && errno != ENOTSUP && errno != ENOSYS)
+        throwHostError(errno);
+}
+
 size_t PlainDataFork::getEOF()
 {
     if(fd <= 0)
