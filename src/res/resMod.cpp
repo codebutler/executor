@@ -13,20 +13,13 @@
 #include <mman/mman.h>
 #include <file/file.h>
 
+#include <algorithm>
+#include <cstring>
+
 using namespace Executor;
-
-typedef res_sorttype_t *sorttypeptr;
-
-typedef GUEST<sorttypeptr> *sorttypehand;
 
 static LONGINT addtype(resmaphand, ResType);
 static LONGINT addname(resmaphand, ConstStringPtr);
-static OSErr writemap(resmaphand);
-static void fillst(sorttypehand, resref *, resref *);
-static void getdat(INTEGER, LONGINT, LONGINT, Handle *);
-static void putdat(INTEGER, LONGINT, LONGINT *, Handle);
-static LONGINT walkst(res_sorttype_t *, res_sorttype_t *, INTEGER, LONGINT);
-static void compactdata(resmaphand);
 
 void Executor::C_SetResInfo(Handle res, INTEGER id, ConstStringPtr name)
 {
@@ -287,230 +280,241 @@ void Executor::C_RemoveResource(Handle res)
     EWALKTR(tr)
 }
 
-/* writemap:  given a map, writemap writes it out */
+/* Where the data of a resource lies takes three bytes in the map, and all of them
+   set means nowhere. */
+static constexpr LONGINT NOWHERE = 0xFFFFFF;
 
-static OSErr writemap(resmaphand map)
+static OSErr readat(INTEGER fn, LONGINT offset, LONGINT n, void *p)
 {
-    OSErr terr;
-    LONGINT lc;
-
-    terr = SetFPos((*map)->resfn, fsFromStart, 0L);
-    if(terr != noErr)
-        return (terr);
-    lc = sizeof(reshead);
-    terr = FSWriteAll((*map)->resfn, inout(lc), (Ptr) & ((*map)->rh));
-    if(terr != noErr)
-        return (terr);
-    terr = SetFPos((*map)->resfn, fsFromStart, (*map)->rh.rmapoff);
-    if(terr != noErr)
-        return (terr);
-    lc = (*map)->rh.maplen;
-
-    auto saveAttr = (*map)->resfatr;
-    (*map)->resfatr &= ~mapChanged;
-
-    terr = FSWriteAll((*map)->resfn, inout(lc), (Ptr)*map);
-    if(terr != noErr)
-        (*map)->resfatr = saveAttr;
-
-    return (terr);
+    OSErr err = SetFPos(fn, fsFromStart, offset);
+    if(err == noErr && n > 0)
+        err = FSReadAll(fn, inout(n), (Ptr)p);
+    return err;
 }
 
-/* writeResourceInternal is the helper routine for WriteResource, the
-	      resource file associated with map is updated to include
-	      the resource pointed to by rr */
-
-static void writeResourceInternal(resmaphand map, resref *rr)
+static OSErr writeat(INTEGER fn, LONGINT offset, LONGINT n, const void *p)
 {
-    LONGINT rsize, newloc, lc;
-    GUEST<LONGINT> swappedrsize;
-    Handle res;
+    OSErr err = SetFPos(fn, fsFromStart, offset);
+    if(err == noErr && n > 0)
+        err = FSWriteAll(fn, inout(n), (Ptr)p);
+    return err;
+}
 
-    res = (Handle)rr->rhand;
-    if((rr->ratr & resChanged) && res)
+static OSErr copywithin(INTEGER fn, LONGINT from, LONGINT to, LONGINT n)
+{
+    Byte buf[4096];
+    OSErr err = noErr;
+    for(LONGINT done = 0; done < n && err == noErr;)
     {
-        rsize = GetHandleSize(res);
-        if(rr->doff[0] == 0xFF && rr->doff[1] == 0xFF && rr->doff[2] == 0xFF)
-        {
-            newloc = (*map)->rh.rmapoff - (*map)->rh.rdatoff;
-            (*map)->rh.rmapoff = (*map)->rh.rmapoff + rsize + sizeof(LONGINT);
-            (*map)->rh.datlen = (*map)->rh.datlen + rsize + sizeof(LONGINT);
-            B3ASSIGN(rr->doff, newloc);
-        }
-        else
-            newloc = B3TOLONG(rr->doff);
-        ROMlib_setreserr(SetFPos((*map)->resfn, fsFromStart, (*map)->rh.rdatoff + newloc));
-        if(LM(ResErr) != noErr)
-            return;
-        lc = sizeof(LONGINT);
-        swappedrsize = rsize;
-        ROMlib_setreserr(FSWriteAll((*map)->resfn, inout(lc), (Ptr)&swappedrsize));
-        if(LM(ResErr) != noErr)
-            return;
-        lc = rsize;
-        ROMlib_setreserr(FSWriteAll((*map)->resfn, inout(lc), *res));
-        if(LM(ResErr) != noErr)
-            return;
-        rr->ratr &= ~resChanged;
+        LONGINT now = std::min<LONGINT>(sizeof(buf), n - done);
+        err = readat(fn, from + done, now, buf);
+        if(err == noErr)
+            err = writeat(fn, to + done, now, buf);
+        done += now;
     }
-    else
-        ROMlib_setreserr(noErr);
+    return err;
 }
 
-static void fillst(sorttypehand st, resref *rp, resref *rep)
+static OSErr flushfile(INTEGER fn)
 {
-    res_sorttype_t *end = *st, *sp;
-    LONGINT newoff;
+    ParamBlockRec pb;
+    memset(&pb, 0, sizeof(pb));
+    pb.ioParam.ioRefNum = fn;
+    return PBFlushFile(&pb, false);
+}
 
-    end++->diskoff = -1; /* real disk offsets are always > 0 */
-    while(rp != rep)
+/* writehead: from now on the file has what `head` points to. When that fails, it
+   gets the header it had. */
+static OSErr writehead(INTEGER fn, reshead& head, reshead& before)
+{
+    OSErr err = writeat(fn, 0, sizeof(reshead), &head);
+    if(err == noErr)
+        err = flushfile(fn);
+    if(err != noErr)
+        writeat(fn, 0, sizeof(reshead), &before);
+    return err;
+}
+
+/* newdata: the data of a resource that the file does not have yet, or nil */
+static Handle newdata(resref *rr)
+{
+    Handle h = (Handle)rr->rhand;
+    return (rr->ratr & resChanged) && h && *h ? h : nullptr;
+}
+
+/* datalength: how much data a resource has, where saveresfile takes it from */
+static OSErr datalength(resmaphand map, resref *rr, LONGINT eof, LONGINT *np)
+{
+    *np = 0;
+    if(Handle h = newdata(rr))
     {
-        newoff = B3TOLONG(rp->doff);
-        for(sp = end - 1; newoff < sp->diskoff; sp--)
-            ;
-        sp++;
-        BlockMoveData((Ptr)sp, (Ptr)(sp + 1), (Size)(end - sp) * sizeof(res_sorttype_t));
-        sp->diskoff = newoff;
-        sp->rrptr = rp;
-        end++;
-        rp++;
+        *np = GetHandleSize(h);
+        return noErr;
     }
+    LONGINT off = B3TOLONG(rr->doff);
+    if(off == NOWHERE)
+        return noErr;
+
+    /* There are files with resources that end behind the file. What is there of
+       them is kept. */
+    LONGINT start = (*map)->rh.rdatoff + off + sizeof(LONGINT);
+    if(start > eof)
+        return noErr;
+    GUEST<LONGINT> n;
+    OSErr err = readat((*map)->resfn, start - sizeof(LONGINT), sizeof(n), &n);
+    if(err == noErr)
+        *np = std::max<LONGINT>(0, std::min<LONGINT>(n, eof - start));
+    return err;
 }
 
-static void getdat(INTEGER fn, LONGINT datoff, LONGINT doff, Handle *h)
+template<typename Fn>
+static OSErr eachresource(resmaphand map, Fn fn)
 {
-    LONGINT size, lc;
-    GUEST<LONGINT> size_s;
-
-    gui_assert(datoff >= 0);
-    gui_assert(doff >= 0);
-    SetFPos(fn, fsFromStart, datoff + doff);
-    lc = sizeof(LONGINT);
-    FSReadAll(fn, inout(lc), (Ptr)&size_s);
-    size = size_s;
-    gui_assert(size >= 0);
-    *h = NewHandle(size);
-    gui_assert(*h);
-    HSetState(*h, RSRCBIT);
-    lc = size;
-    HLock(*h);
-    FSReadAll(fn, inout(lc), **h);
-    gui_assert(lc == size);
-    HUnlock(*h);
-}
-
-static void putdat(INTEGER fn, LONGINT datoff, LONGINT *doffp, Handle h)
-{
-    LONGINT size = GetHandleSize(h), lc;
-    GUEST<LONGINT> swappedsize;
-
-    gui_assert(size >= 0);
-    gui_assert(datoff >= 0);
-    gui_assert(*doffp >= 0);
-    SetFPos(fn, fsFromStart, datoff + *doffp);
-    lc = sizeof(LONGINT);
-    swappedsize = size;
-    FSWriteAll(fn, inout(lc), (Ptr)&swappedsize);
-    lc = size;
-    HLock(h);
-    FSWriteAll(fn, inout(lc), *h);
-    HUnlock(h);
-    *doffp += sizeof(LONGINT) + size;
-}
-
-static LONGINT walkst(res_sorttype_t *sp, res_sorttype_t *sep, INTEGER fn,
-                      LONGINT datoff)
-{
-    LONGINT size;
-    LONGINT doff;
-    Handle h;
-    LONGINT lc;
-
-    doff = 0;
-    while(sp != sep)
-    {
-        B3ASSIGN(sp->rrptr->doff, doff);
-#if 0
-        if (sp->rrptr->ratr & resChanged) {
-            putdat(fn, datoff, &doff, (Handle) sp->rrptr->rhand);
-        } else if (!sp->rrptr->rhand || !*(Handle)sp->rrptr->rhand) {
-	    getdat(fn, datoff, sp->diskoff, &h);
-	    putdat(fn, datoff, &doff,  h);
-	    DisposeHandle(h);
-	} else if (doff != sp->diskoff)
-	    putdat(fn, datoff, &doff, (Handle) sp->rrptr->rhand);
-        else
-	    doff += GetHandleSize((Handle) sp->rrptr->rhand) +
-							       sizeof(LONGINT);
-#else
-        if(sp->rrptr->ratr & resChanged)
-        {
-            putdat(fn, datoff, &doff, (Handle)sp->rrptr->rhand);
-            sp->rrptr->ratr &= ~resChanged;
-        }
-        else if(doff == sp->diskoff)
-        {
-            /* read and advance */
-            SetFPos(fn, fsFromStart, datoff + doff);
-            lc = sizeof(LONGINT);
-            GUEST<LONGINT> size_s;
-            FSReadAll(fn, inout(lc), (Ptr)&size_s);
-            gui_assert(lc == sizeof(LONGINT));
-            size = size_s;
-            gui_assert(size >= 0);
-            doff += size + sizeof(LONGINT);
-        }
-        else
-        {
-            getdat(fn, datoff, sp->diskoff, &h);
-            putdat(fn, datoff, &doff, h);
-            HSetState(h, HGetState(h) & ~RSRCBIT);
-            DisposeHandle(h);
-        }
-#endif
-        sp++;
-    }
-    return doff;
-}
-
-static void compactdata(resmaphand map)
-{
-    INTEGER nres;
-    LONGINT resoff, datlen;
-    sorttypehand st;
+    INTEGER i, j;
+    typref *tr;
     resref *rr;
-    INTEGER mapstate, ststate;
 
-    resoff = TYPEOFF(map) + sizeof(INTEGER) + (NUMTMINUS1(map) + 1) * sizeof(typref);
-    nres = (NAMEOFF(map) - resoff) / sizeof(resref);
-    st = (sorttypehand)NewHandle((Size)sizeof(res_sorttype_t) * (nres + 1));
-    mapstate = HGetState((Handle)map);
+    WALKTANDR(map, i, tr, j, rr)
+    if(OSErr err = fn(rr))
+        return err;
+    EWALKTANDR(tr, rr)
+    return noErr;
+}
+
+/* saveresfile writes the resources and the map of a file anew, without a gap.
+
+   Nothing the file has is written over before all of the new is on the disk: it
+   goes behind the old, and only then does the header, which says where data and map
+   are, say so. When something fails before that, as on a full disk, the file is
+   what it was, and so is the map in memory: the next try saves what this one could
+   not.
+
+   Then the new goes to the beginning of the file, where it usually is, in the same
+   way. When that fails, the file is good as it is. */
+static OSErr saveresfile(resmaphand map)
+{
+    const INTEGER fn = (*map)->resfn;
+    const LONGINT first = sizeof(reshead) + sizeof(rsrvrec);
+    const LONGINT maplen = (*map)->rh.maplen;
+
+    GUEST<LONGINT> eof_s;
+    OSErr err = GetEOF(fn, &eof_s);
+    if(err != noErr)
+        return err;
+    const LONGINT eof = eof_s;
+
+    reshead before;
+    err = readat(fn, 0, sizeof(before), &before);
+    if(err != noErr)
+        return err;
+
+    /* the map as it will be in the file */
+    resmaphand copy = (resmaphand)NewHandle(maplen);
+    err = MemError();
+    if(err != noErr)
+        return err;
+    const SignedByte mapstate = HGetState((Handle)map);
     HLock((Handle)map);
-    rr = (resref *)((char *)*map + resoff);
-    fillst(st, rr, rr + nres);
-    ststate = HGetState((Handle)st);
-    HLock((Handle)st);
-    datlen = walkst(*st + 1, *st + nres + 1, (*map)->resfn,
-                    (*map)->rh.rdatoff);
-    HSetState((Handle)st, ststate);
+    HLock((Handle)copy);
+    BlockMoveData((Ptr)*map, (Ptr)*copy, maplen);
+    auto incopy = [&](resref *rr) {
+        return (resref *)((char *)*copy + ((char *)rr - (char *)*map));
+    };
+
+    LONGINT datlen = 0;
+    err = eachresource(map, [&](resref *rr) -> OSErr {
+        LONGINT n;
+        if(OSErr err = datalength(map, rr, eof, &n))
+            return err;
+        if(datlen >= NOWHERE)
+            return dskFulErr;
+        B3ASSIGN(incopy(rr)->doff, datlen);
+        incopy(rr)->ratr &= ~resChanged;
+        datlen += sizeof(LONGINT) + n;
+        return noErr;
+    });
+    (*copy)->resfatr &= ~(mapChanged | mapCompact);
+
+    const LONGINT size = datlen + maplen;
+    const LONGINT live = std::min<LONGINT>(before.rdatoff, before.rmapoff);
+    const LONGINT place = live >= first + size ? first : std::max(eof, first + size);
+
+    auto writemap = [&](LONGINT at) {
+        (*copy)->rh.rdatoff = at;
+        (*copy)->rh.rmapoff = at + datlen;
+        (*copy)->rh.datlen = datlen;
+        OSErr err = writeat(fn, at + datlen, maplen, (Ptr)*copy);
+        return err == noErr ? flushfile(fn) : err;
+    };
+
+    if(err == noErr)
+    {
+        if(place != first)
+            err = SetEOF(fn, place + size);
+        if(err == noErr)
+            err = eachresource(map, [&](resref *rr) -> OSErr {
+                LONGINT n;
+                if(OSErr err = datalength(map, rr, eof, &n))
+                    return err;
+                const LONGINT to = place + B3TOLONG(incopy(rr)->doff);
+                GUEST<LONGINT> n_s = n;
+                if(OSErr err = writeat(fn, to, sizeof(n_s), &n_s))
+                    return err;
+                if(Handle h = newdata(rr))
+                {
+                    const SignedByte state = HGetState(h);
+                    HLock(h);
+                    OSErr err = writeat(fn, to + sizeof(LONGINT), n, (Ptr)*h);
+                    HSetState(h, state);
+                    return err;
+                }
+                return copywithin(fn, (*map)->rh.rdatoff + B3TOLONG(rr->doff) + sizeof(LONGINT),
+                                  to + sizeof(LONGINT), n);
+            });
+        if(err == noErr)
+            err = writemap(place);
+        if(err != noErr && place != first)
+            SetEOF(fn, eof);
+    }
+    if(err == noErr)
+        err = writehead(fn, (*copy)->rh, before);
+
+    if(err == noErr)
+    {
+        eachresource(map, [&](resref *rr) -> OSErr {
+            for(int k = 0; k < 3; k++)
+                rr->doff[k] = incopy(rr)->doff[k];
+            rr->ratr &= ~resChanged;
+            return noErr;
+        });
+        (*map)->rh = (*copy)->rh;
+        (*map)->resfatr = (*copy)->resfatr;
+
+        bool atfirst = place == first;
+        if(!atfirst && copywithin(fn, place, first, datlen) == noErr
+           && writemap(first) == noErr)
+        {
+            before = (*map)->rh;
+            if(writehead(fn, (*copy)->rh, before) == noErr)
+            {
+                (*map)->rh = (*copy)->rh;
+                atfirst = true;
+            }
+        }
+        if(atfirst)
+            SetEOF(fn, first + size);
+    }
+
     HSetState((Handle)map, mapstate);
-    (*map)->resfatr |= mapChanged;
-    (*map)->resfatr &= ~mapCompact;
-    (*map)->rh.rmapoff = sizeof(reshead) + sizeof(rsrvrec) + datlen;
-    (*map)->rh.datlen = datlen;
-    DisposeHandle((Handle)st);
+    DisposeHandle((Handle)copy);
+    return err;
 }
 
 void Executor::C_UpdateResFile(INTEGER rn)
 {
     resmaphand map;
-    INTEGER i, j;
-    typref *tr;
-    resref *rr;
-    Boolean needtowalk;
     fcbrec *fp;
     OSErr err;
-    IOParam iopb;
 
     map = ROMlib_rntohandl(rn, (Handle *)0);
     if(!map)
@@ -524,31 +528,9 @@ void Executor::C_UpdateResFile(INTEGER rn)
      *	  the one (above) it replaces.
      */
     fp = PRNTOFPERR((*map)->resfn, &err);
-    if(err == noErr && (fp->fcflags & fcwriteperm))
-    {
-        needtowalk = true;
-        if((*map)->resfatr & mapCompact)
-        {
-            compactdata(map);
-            needtowalk = false;
-        }
-        if((*map)->resfatr & mapChanged)
-        {
-            if(needtowalk)
-            {
-                WALKTANDR(map, i, tr, j, rr)
-                writeResourceInternal(map, rr);
-                if(LM(ResErr) != noErr)
-                    return;
-                EWALKTANDR(tr, rr)
-            }
-            ROMlib_setreserr(writemap(map));
-            if(LM(ResErr) != noErr)
-                return;
-        }
-        iopb.ioRefNum = (*map)->resfn;
-        PBFlushFile((ParmBlkPtr)&iopb, false);
-    }
+    if(err == noErr && (fp->fcflags & fcwriteperm)
+       && ((*map)->resfatr & (mapChanged | mapCompact)))
+        ROMlib_setreserr(saveresfile(map));
 }
 
 void Executor::C_WriteResource(Handle res)
@@ -558,9 +540,42 @@ void Executor::C_WriteResource(Handle res)
     resref *rr;
 
     ROMlib_setreserr(ROMlib_findres(res, &map, &tr, &rr));
-    if(LM(ResErr) != noErr)
+    if(LM(ResErr) != noErr || !newdata(rr))
         return;
-    writeResourceInternal(map, rr);
+
+    /* Behind all that the file has: until the map is written too, it is what the
+       file says. */
+    const INTEGER fn = (*map)->resfn;
+    GUEST<LONGINT> eof_s;
+    if(ROMlib_setreserr(GetEOF(fn, &eof_s)) != noErr)
+        return;
+    const LONGINT eof = eof_s, off = eof - (*map)->rh.rdatoff;
+    if(off >= NOWHERE)
+    {
+        ROMlib_setreserr(saveresfile(map));
+        return;
+    }
+
+    const LONGINT n = GetHandleSize(res);
+    GUEST<LONGINT> n_s = n;
+    const SignedByte state = HGetState(res);
+    HLock(res);
+    OSErr err = SetEOF(fn, eof + sizeof(LONGINT) + n);
+    if(err == noErr)
+        err = writeat(fn, eof, sizeof(n_s), &n_s);
+    if(err == noErr)
+        err = writeat(fn, eof + sizeof(LONGINT), n, (Ptr)*res);
+    HSetState(res, state);
+    if(err != noErr)
+        SetEOF(fn, eof);
+    else
+    {
+        B3ASSIGN(rr->doff, off);
+        rr->ratr &= ~resChanged;
+        (*map)->rh.datlen = off + sizeof(LONGINT) + n;
+        (*map)->resfatr |= mapChanged | mapCompact;
+    }
+    ROMlib_setreserr(err);
 }
 
 void Executor::C_SetResPurge(Boolean install)

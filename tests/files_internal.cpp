@@ -1,6 +1,8 @@
 #include "gtest/gtest.h"
 
 #include <file/file.h>
+#include <MemoryMgr.h>
+#include <ResourceMgr.h>
 #include <util/macstrings.h>
 
 #include "compat.h"
@@ -371,6 +373,77 @@ TEST_F(HostFolder, aTypeThatDoesNotFitChangesNothing)
 
     EXPECT_EQ(noErr, info(PSTR("first"), true));
     EXPECT_EQ(text, read("first"));
+}
+#endif
+
+#ifndef __APPLE__
+TEST_F(HostFolder, aResourceFileStaysReadableOnAFullDisk)
+{
+    auto open = [&](StringPtr name, SignedByte permission) {
+        INTEGER ref = HOpenResFile(spec->vRefNum, spec->parID, name, permission);
+        EXPECT_EQ(noErr, ResError());
+        return ref;
+    };
+    auto fill = [](Handle h, char c, LONGINT n) {
+        SetHandleSize(h, n);
+        ASSERT_EQ(noErr, MemError());
+        memset(*h, c, n);
+    };
+    auto check = [](INTEGER id, char c, LONGINT n) {
+        Handle h = Get1Resource("TEST"_4, id);
+        ASSERT_NE(nullptr, h);
+        ASSERT_EQ(n, GetHandleSize(h));
+        EXPECT_EQ(std::string(n, c), std::string((const char *)(char *)*h, n));
+    };
+
+    HCreateResFile(spec->vRefNum, spec->parID, PSTR("res"));
+    ASSERT_EQ(noErr, ResError());
+    INTEGER ref = open(PSTR("res"), fsRdWrPerm);
+    Handle one = NewHandle(3000), two = NewHandle(2000);
+    fill(one, 'a', 3000);
+    fill(two, 'b', 2000);
+    AddResource(one, "TEST"_4, 1, PSTR("one"));
+    AddResource(two, "TEST"_4, 2, PSTR("two"));
+    UpdateResFile(ref);
+    ASSERT_EQ(noErr, ResError());
+
+    fill(one, 'c', 30000);
+    ChangedResource(one);
+    OSErr saved, written;
+    {
+        FullDisk full(20000);
+        WriteResource(one);
+        written = ResError();
+        UpdateResFile(ref);
+        saved = ResError();
+    }
+    EXPECT_EQ(dskFulErr, written);
+    EXPECT_EQ(dskFulErr, saved);
+
+    // What is on the disk now, as somebody finds it who opens it for the first time.
+    fs::copy_file(dir / "res", dir / "copy");
+    if(fs::exists(dir / "%res"))
+        fs::copy_file(dir / "%res", dir / "%copy");
+    ASSERT_EQ(noErr, create(PSTR("again")));
+    INTEGER ref2 = open(PSTR("copy"), fsRdPerm);
+    check(1, 'a', 3000);
+    check(2, 'b', 2000);
+    CloseResFile(ref2);
+
+    // With room again nothing of it is lost.
+    UseResFile(ref);
+    WriteResource(one);
+    EXPECT_EQ(noErr, ResError());
+    fill(two, 'd', 2500);
+    ChangedResource(two);
+    CloseResFile(ref);
+    EXPECT_EQ(noErr, ResError());
+    ref = open(PSTR("res"), fsRdPerm);
+    check(1, 'c', 30000);
+    check(2, 'd', 2500);
+    CloseResFile(ref);
+    if(fs::exists(dir / "%res"))
+        EXPECT_LT(fs::file_size(dir / "%res"), 34000);
 }
 #endif
 

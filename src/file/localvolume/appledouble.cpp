@@ -466,6 +466,25 @@ AppleSingleDoubleFile::EntryDescriptorIterator AppleSingleDoubleFile::setEOFComm
     if(!moves.empty())
         file->flush();      // before something new gets the old places
 
+    if(sz < before)
+    {
+        uint64_t last = headerEnd;
+        for(const auto& desc : descriptors)
+            last = std::max<uint64_t>(last, uint64_t(uint32_t(desc.offset)) + uint32_t(desc.length));
+        try
+        {
+            if(last < file->getEOF())
+            {
+                file->flush();
+                file->setEOF(last);
+            }
+        }
+        catch(...)
+        {
+            // Then the file is longer than it needs to be.
+        }
+    }
+
     return descriptors.begin() + index;
 }
 
