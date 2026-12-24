@@ -269,23 +269,18 @@ const uint32_t Executor::ROMlib_pixel_size_mask[6] = {
         }                                                                     \
         else if(active_screen_addr_p(&the_port->portBits))                    \
         {                                                                     \
-            PixMap copy_of_screen;                                            \
-            /* Yore rootless: a private winbuf under a <32bpp screen is 32bpp  \
-             * XRGB, not the MainDevice's 1-bit format — describe it as such \
-             * instead of copying the screen PixMap. */                       \
-            if(yoreRootlessIsWinBuf(                                            \
-                   (uintptr_t)(char *)the_port->portBits.baseAddr)  \
-               && PIXMAP_PIXEL_SIZE(GD_PMAP(LM(TheGDevice))) != 32)           \
+            PixMap copy_of_screen = **GD_PMAP(LM(TheGDevice));                \
+            /* A window may have a buffer of its own: what is there is changed,\
+             * not what the screen has at that place. Such a buffer has 32 bits\
+             * a pixel, whatever the screen has. */                           \
+            copy_of_screen.baseAddr = the_port->portBits.baseAddr;            \
+            if(yoreRootlessIsWinBuf(                                          \
+                   (uintptr_t)(char *)the_port->portBits.baseAddr))           \
             {                                                                 \
-                copy_of_screen = **GD_PMAP(LM(TheGDevice));                   \
-                copy_of_screen.baseAddr = the_port->portBits.baseAddr;        \
                 copy_of_screen.rowBytes = the_port->portBits.rowBytes         \
                     | PIXMAP_DEFAULT_ROW_BYTES;                               \
-                pixmap_set_pixel_fields(&copy_of_screen, 32);                 \
-            }                                                                 \
-            else                                                              \
-            {                                                                 \
-                copy_of_screen = **GD_PMAP(LM(TheGDevice));                   \
+                if(copy_of_screen.pixelSize != 32)                            \
+                    pixmap_set_pixel_fields(&copy_of_screen, 32);             \
             }                                                                 \
             copy_of_screen.bounds = the_port->portBits.bounds;                \
             blt_fancy_pat_mode_to_pixmap(rh, mode, nullptr,                   \
