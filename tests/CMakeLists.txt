@@ -99,6 +99,9 @@ else()
     gtest_discover_tests(tests)
 
     if(TARGET front-end-wayland-windows)
+        # What the front end's folder found does not reach this one.
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(WaylandClient REQUIRED IMPORTED_TARGET wayland-client)
         pkg_check_modules(WaylandServer IMPORTED_TARGET wayland-server)
         if(WaylandServer_FOUND)
             add_executable(clipboard-tests clipboard.cpp)
